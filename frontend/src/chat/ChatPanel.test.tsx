@@ -153,6 +153,58 @@ describe('ChatPanel', () => {
     expect(speechSynthesisMock.speak).not.toHaveBeenCalled()
   })
 
+  it('answers from a chosen data source and shows where the answer came from', async () => {
+    const source = {
+      id: '0b9a1f0e-3c1d-4a7e-9f00-2b6f2f1a9c11',
+      name: 'Orders',
+      description: '',
+      tableSchema: 'id int',
+      endpointUrl: 'https://api.example.com/orders',
+      authHeaderName: null,
+      createdAt: '2026-12-04T00:00:00Z',
+      updatedAt: '2026-12-04T00:00:00Z',
+    }
+    const fetchMock = mockApi({
+      '/api/ai/status': configured,
+      '/api/ai/chat': [
+        () =>
+          jsonResponse({
+            reply: '2 orders are paid.',
+            model: 'm',
+            dataSource: { name: 'Orders', totalRows: 3, includedRows: 3, truncated: false },
+          }),
+        () =>
+          jsonResponse(
+            { error: 'Could not load the data source: The endpoint answered HTTP 401' },
+            424,
+          ),
+      ],
+    })
+    render(<ChatPanel dataSources={[source]} onManageDataSources={() => {}} />)
+    fireEvent.change(screen.getByLabelText('Answer from'), { target: { value: source.id } })
+    const input = screen.getByLabelText('Message')
+    await vi.waitFor(() => expect(input).toBeEnabled())
+    fireEvent.change(input, { target: { value: 'How many are paid?' } })
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter' })
+    })
+
+    expect(await screen.findByText('2 orders are paid.')).toBeInTheDocument()
+    expect(screen.getByText('From Orders, 3 rows')).toBeInTheDocument()
+    const body = JSON.parse(
+      String(fetchMock.mock.calls.find(([url]) => url === '/api/ai/chat')![1]!.body),
+    )
+    expect(body.dataSourceId).toBe(source.id)
+
+    fireEvent.change(input, { target: { value: 'And open ones?' } })
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter' })
+    })
+    expect(
+      await screen.findByText('Could not load the data source: The endpoint answered HTTP 401'),
+    ).toBeInTheDocument()
+  })
+
   it('falls back to text mode when the browser has no speech recognition', async () => {
     mockApi({ '/api/ai/status': configured })
     render(<ChatPanel />)

@@ -55,6 +55,14 @@ services:
       # AI stays off (routes answer 503) while NVIDIA_API_KEY is empty.
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       NVIDIA_MODEL: ${NVIDIA_MODEL:-nvidia/nemotron-3.5-lightning-30b-a3b}
+      # Data sources: auth headers are refused while the key is empty, and
+      # private/localhost endpoints are refused unless explicitly allowed.
+      DATA_SOURCE_ENCRYPTION_KEY: ${DATA_SOURCE_ENCRYPTION_KEY:-}
+      DATA_SOURCE_ALLOW_PRIVATE_HOSTS: ${DATA_SOURCE_ALLOW_PRIVATE_HOSTS:-false}
+    # Lets a local API on the host be reached as host.docker.internal (still
+    # subject to DATA_SOURCE_ALLOW_PRIVATE_HOSTS).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       migrate:
         condition: service_completed_successfully

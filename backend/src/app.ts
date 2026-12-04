@@ -12,8 +12,10 @@ import type { Config } from './config.js';
 import type { Pool } from './db/pool.js';
 import { errorHandler, notFound } from './middleware/errors.js';
 import { requireTrustedOrigin } from './middleware/originCheck.js';
+import { createDataSourceLoader } from './dataSources/service.js';
 import { aiRouter } from './routes/ai.js';
 import { authRouter } from './routes/auth.js';
+import { dataSourcesRouter } from './routes/dataSources.js';
 import { healthRouter } from './routes/health.js';
 
 export function createApp(
@@ -72,7 +74,8 @@ export function createApp(
   api.use('/health', healthRouter);
   api.use(loadSession(pool, config.session));
   api.use('/auth', authRouter(pool, config));
-  api.use('/ai', aiRouter(aiClient, config));
+  api.use('/ai', aiRouter(aiClient, config, createDataSourceLoader(pool, config.dataSources)));
+  api.use('/data-sources', dataSourcesRouter(pool, config));
   app.use('/api', api);
 
   app.use(notFound);

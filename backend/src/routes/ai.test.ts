@@ -6,6 +6,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { AiError, type AiClient } from '../ai/client.js';
 import { loadConfig } from '../config.js';
 import { errorHandler } from '../middleware/errors.js';
+import { DataFetchError } from '../dataSources/fetcher.js';
+import type { DataSourceLoader } from '../dataSources/service.js';
 import { aiRouter } from './ai.js';
 
 const config = loadConfig({
@@ -21,7 +23,7 @@ function fakeClient(chat: AiClient['chat']): AiClient {
 
 // Mounts the router behind a stand-in for the session middleware, so these
 // tests need no database. requireAuth itself is still exercised.
-function makeApp(aiClient: AiClient | undefined, signedIn = true) {
+function makeApp(aiClient: AiClient | undefined, signedIn = true, loader?: DataSourceLoader) {
   const app = express();
   app.use(express.json());
   app.use(pinoHttp({ logger: pino({ level: 'silent' }) }));
@@ -30,7 +32,7 @@ function makeApp(aiClient: AiClient | undefined, signedIn = true) {
     if (signedIn) req.user = { id: userId, email: 'a@example.com' };
     next();
   });
-  app.use('/api/ai', aiRouter(aiClient, config));
+  app.use('/api/ai', aiRouter(aiClient, config, loader));
   app.use(errorHandler);
   return app;
 }
@@ -217,5 +219,75 @@ describe('POST /api/ai/chat', () => {
     expect(limited.body.error).toContain('too quickly');
     const otherUser = await request(app).post('/api/ai/chat').set('x-test-user', '2').send(hello);
     expect(otherUser.status).toBe(200);
+  });
+
+  describe('chat with a data source', () => {
+    const SOURCE_ID = '0b9a1f0e-3c1d-4a7e-9f00-2b6f2f1a9c11';
+    const body = {
+      messages: [{ role: 'user', content: 'How many rows?' }],
+      dataSourceId: SOURCE_ID,
+    };
+
+    it('puts the fetched data in the system prompt', async () => {
+      const client = fakeClient(async () => ({
+        content: 'Two.',
+        model: 'm',
+        finishReason: 'stop',
+        usage: null,
+      }));
+      const loader = vi.fn<DataSourceLoader>(async () => ({
+        sourceName: 'Orders',
+        prompt: '<data>[1,2]</data>',
+        snapshot: { text: '[1,2]', totalRows: 2, includedRows: 2, truncated: false },
+        bytes: 5,
+      }));
+      const res = await request(makeApp(client, true, loader))
+        .post('/api/ai/chat')
+        .set('x-test-user', 'user-dsrc')
+        .send(body);
+      expect(res.status).toBe(200);
+      expect(res.body.dataSource).toEqual({
+        name: 'Orders',
+        totalRows: 2,
+        includedRows: 2,
+        truncated: false,
+      });
+      expect(loader).toHaveBeenCalledWith('user-dsrc', SOURCE_ID, expect.any(AbortSignal));
+      const [messages] = vi.mocked(client.chat).mock.calls[0]!;
+      expect(messages[0]!.content).toContain('<data>[1,2]</data>');
+    });
+
+    it('answers 404 for an unknown source and 424 when the fetch fails', async () => {
+      const client = fakeClient(async () => {
+        throw new Error('should not be called');
+      });
+      const missing = await request(makeApp(client, true, async () => null))
+        .post('/api/ai/chat')
+        .set('x-test-user', 'user-dsrc-2')
+        .send(body);
+      expect(missing.status).toBe(404);
+
+      const failing = await request(
+        makeApp(client, true, async () => {
+          throw new DataFetchError('http_status', 'The endpoint answered HTTP 401', 401);
+        }),
+      )
+        .post('/api/ai/chat')
+        .set('x-test-user', 'user-dsrc-3')
+        .send(body);
+      expect(failing.status).toBe(424);
+      expect(failing.body.error).toBe('Could not load the data source: The endpoint answered HTTP 401');
+      expect(client.chat).not.toHaveBeenCalled();
+    });
+
+    it('rejects a malformed data source id', async () => {
+      const res = await request(makeApp(fakeClient(async () => {
+        throw new Error('should not be called');
+      })))
+        .post('/api/ai/chat')
+        .set('x-test-user', 'user-dsrc-4')
+        .send({ ...body, dataSourceId: '../../etc' });
+      expect(res.status).toBe(400);
+    });
   });
 });

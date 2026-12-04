@@ -9,6 +9,15 @@ const logger = createLogger(config.logLevel);
 const pool = createPool({ databaseUrl: config.databaseUrl, max: config.dbPoolMax }, logger);
 const app = createApp(config, logger, pool);
 
+if (config.dataSources.allowPrivateHosts) {
+  logger.warn(
+    'DATA_SOURCE_ALLOW_PRIVATE_HOSTS is on: data sources may reach private and loopback addresses. Use only in development.',
+  );
+}
+if (!config.dataSources.encryptionKey) {
+  logger.info('DATA_SOURCE_ENCRYPTION_KEY is not set: data sources cannot store auth headers');
+}
+
 const server = app.listen(config.port, () => {
   logger.info({ port: config.port, env: config.nodeEnv }, 'Server listening');
 });
