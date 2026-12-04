@@ -4,9 +4,10 @@ const DEFAULT_TIMEOUT_MS = 10_000
 export class ApiError extends Error {
   readonly status?: number
   /**
-   * The backend's own `error` text for a 4xx response, when it sent one.
-   * The backend writes these for users (validation problems and the like);
-   * 5xx bodies are never surfaced.
+   * The backend's own `error` text for a 4xx or gateway (502/503/504)
+   * response, when it sent one. The backend writes these for users
+   * (validation problems, what the data API answered); 500 bodies are never
+   * surfaced.
    */
   readonly serverMessage?: string
 
@@ -21,7 +22,8 @@ export class ApiError extends Error {
 const MAX_SERVER_MESSAGE_CHARS = 300
 
 async function readServerMessage(response: Response): Promise<string | undefined> {
-  if (response.status < 400 || response.status >= 500) return undefined
+  const gateway = response.status >= 502 && response.status <= 504
+  if (response.status < 400 || (response.status >= 500 && !gateway)) return undefined
   try {
     const body: unknown = await response.json()
     const error = (body as { error?: unknown } | null)?.error

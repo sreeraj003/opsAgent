@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import {
   deleteDataSource,
   describeError,
-  testDataSource,
-  type ConnectionTest,
+  DIALECT_LABELS,
+  testSavedDataSource,
   type DataSource,
 } from '../api/dataSources'
-import DataSourceForm from './DataSourceForm'
+import DataSourceWizard from './DataSourceWizard'
+import TestResultView, { type TestState } from './TestResultView'
 import type { DataSourcesState } from './useDataSources'
 
 type Props = {
@@ -14,31 +15,11 @@ type Props = {
   reload: () => void
 }
 
-type Editing = { kind: 'none' } | { kind: 'new' } | { kind: 'edit'; source: DataSource }
+type Editing = { kind: 'none' } | { kind: 'new' } | { kind: 'edit'; id: string }
 
-type TestState =
-  | { kind: 'running' }
-  | { kind: 'ok'; result: ConnectionTest }
-  | { kind: 'error'; message: string }
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
-
-function describeTest(result: ConnectionTest): string {
-  const rows =
-    result.totalRows === null
-      ? 'no row list found, the whole response is used'
-      : `${result.totalRows} ${result.totalRows === 1 ? 'row' : 'rows'}`
-  const cut =
-    result.truncatedForAi && result.includedRows !== null
-      ? `. Only the first ${result.includedRows} rows fit in the assistant's context.`
-      : result.truncatedForAi
-        ? ". The response is cut off to fit the assistant's context."
-        : ''
-  return `Connected: HTTP ${result.status}, ${rows}, ${formatBytes(result.bytes)} in ${result.latencyMs} ms${cut}`
+function formatWhen(iso: string): string {
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString()
 }
 
 function SettingsPage({ state, reload }: Props) {
@@ -58,17 +39,17 @@ function SettingsPage({ state, reload }: Props) {
     }
   }, [])
 
-  function closeForm(message?: string) {
+  function closeWizard(message?: string) {
     setEditing({ kind: 'none' })
     if (message) setNotice(message)
-    // Return focus to a stable control after the form disappears.
+    // Return focus to a stable control after the wizard disappears.
     requestAnimationFrame(() => addButtonRef.current?.focus())
   }
 
   async function runTest(source: DataSource) {
     setTests((t) => ({ ...t, [source.id]: { kind: 'running' } }))
     try {
-      const result = await testDataSource(source.id)
+      const result = await testSavedDataSource(source.id)
       if (mounted.current) setTests((t) => ({ ...t, [source.id]: { kind: 'ok', result } }))
     } catch (err) {
       if (!mounted.current) return
@@ -77,6 +58,7 @@ function SettingsPage({ state, reload }: Props) {
         [source.id]: { kind: 'error', message: describeError(err, 'The connection test failed.') },
       }))
     }
+    if (mounted.current) reload()
   }
 
   async function confirmDelete(source: DataSource) {
@@ -106,14 +88,15 @@ function SettingsPage({ state, reload }: Props) {
       <section className="card settings-card" aria-labelledby="ds-heading">
         <h2 id="ds-heading">Data sources</h2>
         <p className="settings-intro">
-          Connect a table through a GET API. Paste the table's schema so the assistant knows what
-          each column means, then pick the source in the chat and ask questions in plain language.
-          The assistant calls the endpoint when you ask and answers only from what it returns.
+          Connect your company's existing query API so you can ask questions about your data in plain language.
         </p>
+        <ol className="how-it-works">
+          <li>Enter the GET endpoint that runs SQL and returns rows as JSON.</li>
+          <li>Import your schema export and choose the tables and columns the assistant may use.</li>
+          <li>Pick the source in the chat and ask. The assistant writes a read-only query, checks it, sends it to your API and answers from the rows.</li>
+        </ol>
 
-        <div aria-live="polite">
-          {notice && <p className="notice">{notice}</p>}
-        </div>
+        <div aria-live="polite">{notice && <p className="notice">{notice}</p>}</div>
         {actionError && (
           <p role="alert" className="form-error">
             {actionError}
@@ -131,14 +114,15 @@ function SettingsPage({ state, reload }: Props) {
         )}
 
         {ready && ready.dataSources.length === 0 && editing.kind === 'none' && (
-          <p className="ds-empty">No data sources yet.</p>
+          <p className="ds-empty">No data sources yet. Add one to start asking questions about your data.</p>
         )}
 
         {ready && ready.dataSources.length > 0 && (
           <ul className="ds-list">
             {ready.dataSources.map((source) => {
-              const test = tests[source.id]
+              const test = tests[source.id] ?? { kind: 'idle' }
               const isConfirming = confirmingDelete === source.id
+              const isEditing = editing.kind === 'edit' && editing.id === source.id
               return (
                 <li key={source.id} className="ds-item">
                   <div className="ds-item-head">
@@ -147,30 +131,47 @@ function SettingsPage({ state, reload }: Props) {
                       {source.description && <p className="ds-description">{source.description}</p>}
                       <p className="ds-url">
                         <span className="badge">GET</span> <code>{source.endpointUrl}</code>
+                      </p>
+                      <p className="ds-meta">
+                        <span className="badge">{DIALECT_LABELS[source.sqlDialect]}</span>
+                        <span className="badge">
+                          {source.enabledTableCount} of {source.tableCount} tables on
+                        </span>
                         {source.authHeaderName && (
-                          <span className="badge" title="An auth header value is stored encrypted">
-                            {source.authHeaderName} header saved
+                          <span className="badge" title="Stored encrypted; never shown">
+                            {source.authHeaderName} saved
                           </span>
                         )}
+                        {source.lastTest ? (
+                          <span className={`badge ${source.lastTest.ok ? 'badge-ok' : 'badge-error'}`}>
+                            {source.lastTest.ok ? 'Test passed' : 'Test failed'} {formatWhen(source.lastTest.at)}
+                          </span>
+                        ) : (
+                          <span className="badge">Not tested</span>
+                        )}
                       </p>
+                      {source.tableCount === 0 && (
+                        <p className="field-hint">Edit this source and import its schema before using it in the chat.</p>
+                      )}
                     </div>
                     <div className="ds-item-actions">
                       <button
                         type="button"
                         className="button-small"
                         onClick={() => void runTest(source)}
-                        disabled={test?.kind === 'running'}
-                        aria-label={`${test?.kind === 'running' ? 'Testing' : 'Test'} ${source.name}`}
+                        disabled={test.kind === 'running'}
+                        aria-label={`${test.kind === 'running' ? 'Testing' : 'Test'} ${source.name}`}
                       >
-                        {test?.kind === 'running' ? 'Testing…' : 'Test'}
+                        {test.kind === 'running' ? 'Testing…' : 'Test'}
                       </button>
                       <button
                         type="button"
                         className="button-small"
                         onClick={() => {
                           setNotice(null)
-                          setEditing({ kind: 'edit', source })
+                          setEditing({ kind: 'edit', id: source.id })
                         }}
+                        disabled={editing.kind !== 'none'}
                         aria-label={`Edit ${source.name}`}
                       >
                         Edit
@@ -189,7 +190,7 @@ function SettingsPage({ state, reload }: Props) {
 
                   {isConfirming && (
                     <div className="ds-confirm" role="group" aria-label={`Delete ${source.name}`}>
-                      <span>Delete {source.name}? The chat can no longer use it.</span>
+                      <span>Delete {source.name}? Its saved credentials and table list are removed.</span>
                       <button
                         type="button"
                         className="button-small button-danger"
@@ -209,32 +210,18 @@ function SettingsPage({ state, reload }: Props) {
                     </div>
                   )}
 
-                  <div aria-live="polite">
-                    {test?.kind === 'ok' && (
-                      <div className="ds-test ds-test-ok">
-                        <p>{describeTest(test.result)}</p>
-                        <details>
-                          <summary>Sample of the data</summary>
-                          <pre>{test.result.sample}</pre>
-                        </details>
-                      </div>
-                    )}
-                    {test?.kind === 'error' && (
-                      <p className="form-error">Test failed: {test.message}</p>
-                    )}
-                  </div>
+                  <TestResultView state={test} />
 
-                  {editing.kind === 'edit' && editing.source.id === source.id && (
-                    <DataSourceForm
-                      source={source}
-                      limits={ready.limits}
-                      authHeadersEnabled={ready.authHeadersEnabled}
+                  {isEditing && (
+                    <DataSourceWizard
+                      list={ready}
+                      sourceId={source.id}
                       onSaved={(saved) => {
                         setTests(({ [saved.id]: _old, ...rest }) => rest)
                         reload()
-                        closeForm(`Saved ${saved.name}.`)
+                        closeWizard(`Saved ${saved.name}.`)
                       }}
-                      onCancel={() => closeForm()}
+                      onCancel={() => closeWizard()}
                     />
                   )}
                 </li>
@@ -244,14 +231,13 @@ function SettingsPage({ state, reload }: Props) {
         )}
 
         {ready && editing.kind === 'new' && (
-          <DataSourceForm
-            limits={ready.limits}
-            authHeadersEnabled={ready.authHeadersEnabled}
+          <DataSourceWizard
+            list={ready}
             onSaved={(saved) => {
               reload()
-              closeForm(`Added ${saved.name}. Test it, then pick it in the chat.`)
+              closeWizard(`Added ${saved.name}. Pick it in the chat to ask questions.`)
             }}
-            onCancel={() => closeForm()}
+            onCancel={() => closeWizard()}
           />
         )}
 
@@ -269,9 +255,7 @@ function SettingsPage({ state, reload }: Props) {
               Add data source
             </button>
             {atLimit && (
-              <p className="field-hint">
-                You have reached the limit of {ready.limits.maxSources} data sources.
-              </p>
+              <p className="field-hint">You have reached the limit of {ready.limits.maxSources} data sources.</p>
             )}
           </div>
         )}

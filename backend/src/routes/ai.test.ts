@@ -7,7 +7,7 @@ import { AiError, type AiClient } from '../ai/client.js';
 import { loadConfig } from '../config.js';
 import { errorHandler } from '../middleware/errors.js';
 import { DataFetchError } from '../dataSources/fetcher.js';
-import type { DataSourceLoader } from '../dataSources/service.js';
+import type { DataQuestionHandler } from '../dataSources/ask.js';
 import { aiRouter } from './ai.js';
 
 const config = loadConfig({
@@ -23,7 +23,7 @@ function fakeClient(chat: AiClient['chat']): AiClient {
 
 // Mounts the router behind a stand-in for the session middleware, so these
 // tests need no database. requireAuth itself is still exercised.
-function makeApp(aiClient: AiClient | undefined, signedIn = true, loader?: DataSourceLoader) {
+function makeApp(aiClient: AiClient | undefined, signedIn = true, askData?: DataQuestionHandler) {
   const app = express();
   app.use(express.json());
   app.use(pinoHttp({ logger: pino({ level: 'silent' }) }));
@@ -32,7 +32,7 @@ function makeApp(aiClient: AiClient | undefined, signedIn = true, loader?: DataS
     if (signedIn) req.user = { id: userId, email: 'a@example.com' };
     next();
   });
-  app.use('/api/ai', aiRouter(aiClient, config, loader));
+  app.use('/api/ai', aiRouter(aiClient, config, askData));
   app.use(errorHandler);
   return app;
 }
@@ -224,68 +224,73 @@ describe('POST /api/ai/chat', () => {
   describe('chat with a data source', () => {
     const SOURCE_ID = '0b9a1f0e-3c1d-4a7e-9f00-2b6f2f1a9c11';
     const body = {
-      messages: [{ role: 'user', content: 'How many rows?' }],
+      messages: [{ role: 'user', content: 'How many orders are paid?' }],
       dataSourceId: SOURCE_ID,
     };
+    const client = () =>
+      fakeClient(async () => {
+        throw new Error('the handler makes the AI calls');
+      });
 
-    it('puts the fetched data in the system prompt', async () => {
-      const client = fakeClient(async () => ({
-        content: 'Two.',
-        model: 'm',
-        finishReason: 'stop',
-        usage: null,
+    it('returns the answer with the SQL and result preview', async () => {
+      const askData = vi.fn<DataQuestionHandler>(async () => ({
+        sourceName: 'Shop',
+        reply: '2 orders are paid.',
+        status: 'answered',
+        sql: 'SELECT count(*) AS n FROM orders LIMIT 200',
+        tablesUsed: ['public.orders'],
+        result: { columns: ['n'], rows: [{ n: 2 }], totalRows: 1, returnedRows: 1, truncated: false },
+        exec: { cache: 'miss', attempts: 1, durationMs: 12 },
+        aiCalls: 2,
       }));
-      const loader = vi.fn<DataSourceLoader>(async () => ({
-        sourceName: 'Orders',
-        prompt: '<data>[1,2]</data>',
-        snapshot: { text: '[1,2]', totalRows: 2, includedRows: 2, truncated: false },
-        bytes: 5,
-      }));
-      const res = await request(makeApp(client, true, loader))
+      const res = await request(makeApp(client(), true, askData))
         .post('/api/ai/chat')
         .set('x-test-user', 'user-dsrc')
         .send(body);
       expect(res.status).toBe(200);
-      expect(res.body.dataSource).toEqual({
-        name: 'Orders',
-        totalRows: 2,
-        includedRows: 2,
-        truncated: false,
+      expect(res.body).toMatchObject({
+        reply: '2 orders are paid.',
+        dataSource: { name: 'Shop' },
+        query: { status: 'answered', sql: 'SELECT count(*) AS n FROM orders LIMIT 200', cached: false },
       });
-      expect(loader).toHaveBeenCalledWith('user-dsrc', SOURCE_ID, expect.any(AbortSignal));
-      const [messages] = vi.mocked(client.chat).mock.calls[0]!;
-      expect(messages[0]!.content).toContain('<data>[1,2]</data>');
+      expect(askData).toHaveBeenCalledWith('user-dsrc', SOURCE_ID, expect.objectContaining({ mode: 'text' }), expect.anything(), expect.any(AbortSignal));
     });
 
-    it('answers 404 for an unknown source and 424 when the fetch fails', async () => {
-      const client = fakeClient(async () => {
-        throw new Error('should not be called');
-      });
-      const missing = await request(makeApp(client, true, async () => null))
+    it('answers 404 for an unknown source and 424 when the source is unusable', async () => {
+      const missing = await request(makeApp(client(), true, async () => null))
         .post('/api/ai/chat')
         .set('x-test-user', 'user-dsrc-2')
         .send(body);
       expect(missing.status).toBe(404);
 
-      const failing = await request(
-        makeApp(client, true, async () => {
-          throw new DataFetchError('http_status', 'The endpoint answered HTTP 401', 401);
+      const broken = await request(
+        makeApp(client(), true, async () => {
+          throw new DataFetchError('config', 'The saved secrets could not be decrypted');
         }),
       )
         .post('/api/ai/chat')
         .set('x-test-user', 'user-dsrc-3')
         .send(body);
-      expect(failing.status).toBe(424);
-      expect(failing.body.error).toBe('Could not load the data source: The endpoint answered HTTP 401');
-      expect(client.chat).not.toHaveBeenCalled();
+      expect(broken.status).toBe(424);
+      expect(broken.body.error).toBe('Could not use the data source: The saved secrets could not be decrypted');
+    });
+
+    it('maps AI failures inside the pipeline', async () => {
+      const res = await request(
+        makeApp(client(), true, async () => {
+          throw new AiError('timeout', 'slow');
+        }),
+      )
+        .post('/api/ai/chat')
+        .set('x-test-user', 'user-dsrc-4')
+        .send(body);
+      expect(res.status).toBe(504);
     });
 
     it('rejects a malformed data source id', async () => {
-      const res = await request(makeApp(fakeClient(async () => {
-        throw new Error('should not be called');
-      })))
+      const res = await request(makeApp(client()))
         .post('/api/ai/chat')
-        .set('x-test-user', 'user-dsrc-4')
+        .set('x-test-user', 'user-dsrc-5')
         .send({ ...body, dataSourceId: '../../etc' });
       expect(res.status).toBe(400);
     });

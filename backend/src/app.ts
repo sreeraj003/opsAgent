@@ -12,7 +12,8 @@ import type { Config } from './config.js';
 import type { Pool } from './db/pool.js';
 import { errorHandler, notFound } from './middleware/errors.js';
 import { requireTrustedOrigin } from './middleware/originCheck.js';
-import { createDataSourceLoader } from './dataSources/service.js';
+import { createDataQuestionHandler } from './dataSources/ask.js';
+import { QueryExecutor } from './dataSources/executor.js';
 import { aiRouter } from './routes/ai.js';
 import { authRouter } from './routes/auth.js';
 import { dataSourcesRouter } from './routes/dataSources.js';
@@ -57,7 +58,13 @@ export function createApp(
     }),
   );
 
-  app.use(express.json({ limit: config.bodyLimit }));
+  // Saving a data source carries its imported schema, so those routes get a
+  // larger (still bounded) body limit than the rest of the API.
+  const jsonDefault = express.json({ limit: config.bodyLimit });
+  const jsonDataSources = express.json({ limit: config.dataSources.bodyLimit });
+  app.use((req, res, next) =>
+    (req.path.startsWith('/api/data-sources') ? jsonDataSources : jsonDefault)(req, res, next),
+  );
   app.use(cookieParser());
 
   const api = express.Router();
@@ -74,8 +81,10 @@ export function createApp(
   api.use('/health', healthRouter);
   api.use(loadSession(pool, config.session));
   api.use('/auth', authRouter(pool, config));
-  api.use('/ai', aiRouter(aiClient, config, createDataSourceLoader(pool, config.dataSources)));
-  api.use('/data-sources', dataSourcesRouter(pool, config));
+  // One executor per app: it owns the result cache and per-source rate limits.
+  const executor = new QueryExecutor(config.dataSources);
+  api.use('/ai', aiRouter(aiClient, config, createDataQuestionHandler(pool, config.dataSources, executor)));
+  api.use('/data-sources', dataSourcesRouter(pool, config, executor));
   app.use('/api', api);
 
   app.use(notFound);

@@ -1,7 +1,7 @@
 /**
- * Data source settings and chat-with-data tests against a real PostgreSQL
- * database (TEST_DATABASE_URL, see auth.integration.test.ts) and a local
- * HTTP server standing in for the user's GET API.
+ * Data sources end to end against a real PostgreSQL database
+ * (TEST_DATABASE_URL, see auth.integration.test.ts), a local HTTP server
+ * standing in for the company's SQL-over-GET endpoint, and a scripted AI.
  */
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
@@ -21,21 +21,38 @@ const databaseUrl = process.env.TEST_DATABASE_URL;
 const silentLogger = pino({ level: 'silent' });
 const PASSWORD = 'correct horse battery staple';
 const KEY = randomBytes(32).toString('base64');
-const SECRET = 'Bearer super-secret-token-123';
+const TOKEN = 'Bearer super-secret-token-123';
+const API_KEY = 'query-secret-456';
+
+const SCHEMA = `
+CREATE TABLE public.orders (
+  id integer NOT NULL,
+  customer_id integer REFERENCES public.customers(id),
+  total numeric(10,2), -- order value in USD
+  status text -- open | paid
+);
+CREATE TABLE public.customers (id integer, name text, email text);
+`;
 
 describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
   let pool: Pool;
   let api: http.Server;
   let apiBase: string;
-  let lastAuth: string | undefined;
-  const aiCalls: ChatMessage[][] = [];
+  let seen: { sql: string | null; auth: string | undefined; apiKey: string | null }[] = [];
+  let failNext = 0;
+  let aiCalls: ChatMessage[][] = [];
+  let sqlReplies: string[] = [];
 
   const aiClient: AiClient = {
     provider: 'nvidia',
     defaultModel: 'test/model',
     chat: vi.fn(async (messages) => {
       aiCalls.push([...messages]);
-      return { content: 'There are 3 orders.', model: 'test/model', finishReason: 'stop', usage: null };
+      const system = messages[0]!.content;
+      if (system.includes('You write SQL')) {
+        return { content: sqlReplies.shift() ?? '{"sql": null, "explanation": "none"}', model: 'm', finishReason: 'stop', usage: null };
+      }
+      return { content: 'Two orders are paid.', model: 'm', finishReason: 'stop', usage: null };
     }),
   };
 
@@ -45,7 +62,7 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
       DATABASE_URL: databaseUrl,
       DATA_SOURCE_ENCRYPTION_KEY: KEY,
       DATA_SOURCE_ALLOW_PRIVATE_HOSTS: 'true',
-      DATA_SOURCE_TIMEOUT_MS: '2000',
+      DATA_SOURCE_TIMEOUT_MS: '3000',
       ...env,
     });
     return createApp(config, silentLogger, pool, aiClient);
@@ -58,42 +75,63 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
     return cookies.find((c) => c.startsWith('opsagent_session='))!.split(';')[0]!;
   }
 
-  function sourceBody(overrides: Record<string, unknown> = {}) {
-    return {
-      name: 'Orders',
-      description: 'Customer orders',
-      tableSchema: 'CREATE TABLE orders (id int, customer text, total numeric, status text);',
-      endpointUrl: `${apiBase}/orders`,
-      authHeader: { name: 'Authorization', value: SECRET },
+  async function parsedTables(app: ReturnType<typeof makeApp>, cookie: string) {
+    const res = await request(app).post('/api/data-sources/parse-schema').set('Cookie', cookie).send({ text: SCHEMA, fileName: 'schema.sql' });
+    expect(res.status).toBe(200);
+    return res.body.tables.map((t: { columns: { name: string }[] }) => ({
+      ...t,
+      enabled: true,
+      // Customers' email is hidden from the assistant.
+      columns: t.columns.map((c) => ({ ...c, hidden: c.name === 'email' })),
+    }));
+  }
+
+  async function createSource(app: ReturnType<typeof makeApp>, cookie: string, overrides: Record<string, unknown> = {}) {
+    const body = {
+      name: 'Shop',
+      description: 'Shop database',
+      endpointUrl: `${apiBase}/query`,
+      sqlParam: 'q',
+      sqlDialect: 'postgresql',
+      maxRows: 50,
+      authHeader: { name: 'Authorization', value: TOKEN },
+      extraHeaders: [{ name: 'X-Tenant', value: 'acme' }],
+      secretQuery: [{ name: 'api_key', value: API_KEY }],
+      tables: await parsedTables(app, cookie),
       ...overrides,
     };
+    return request(app).post('/api/data-sources').set('Cookie', cookie).send(body);
+  }
+
+  function ask(app: ReturnType<typeof makeApp>, cookie: string, id: string, question = 'How many orders are paid?') {
+    return request(app)
+      .post('/api/ai/chat')
+      .set('Cookie', cookie)
+      .send({ messages: [{ role: 'user', content: question }], mode: 'text', dataSourceId: id });
   }
 
   beforeAll(async () => {
-    await runner({
-      databaseUrl: databaseUrl!,
-      dir: 'migrations',
-      direction: 'up',
-      migrationsTable: 'pgmigrations',
-      log: () => {},
-    });
+    await runner({ databaseUrl: databaseUrl!, dir: 'migrations', direction: 'up', migrationsTable: 'pgmigrations', log: () => {} });
     pool = createPool({ databaseUrl: databaseUrl!, max: 4 }, silentLogger);
     api = http.createServer((req, res) => {
-      lastAuth = req.headers.authorization;
-      if (req.url === '/orders') {
-        res.setHeader('Content-Type', 'application/json');
-        res.end(
-          JSON.stringify({
-            data: [
-              { id: 1, customer: 'Acme', total: 120, status: 'paid' },
-              { id: 2, customer: 'Globex', total: 80, status: 'open' },
-              { id: 3, customer: 'Initech', total: 45, status: 'paid' },
-            ],
-          }),
-        );
+      const url = new URL(req.url ?? '/', 'http://x');
+      seen.push({ sql: url.searchParams.get('q'), auth: req.headers.authorization, apiKey: url.searchParams.get('api_key') });
+      if (failNext > 0) {
+        failNext--;
+        res.writeHead(503).end();
         return;
       }
-      res.writeHead(500).end();
+      if (req.headers.authorization !== TOKEN || url.searchParams.get('api_key') !== API_KEY) {
+        res.writeHead(401).end();
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      const sql = url.searchParams.get('q') ?? '';
+      if (/count/i.test(sql)) {
+        res.end(JSON.stringify({ rows: [{ paid: 2 }] }));
+      } else {
+        res.end(JSON.stringify({ columns: ['id', 'status'], rows: [[1, 'paid'], [2, 'open'], [3, 'paid']] }));
+      }
     });
     await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
     apiBase = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
@@ -107,161 +145,201 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
 
   beforeEach(async () => {
     await pool.query('TRUNCATE users CASCADE');
-    aiCalls.length = 0;
-    lastAuth = undefined;
+    seen = [];
+    aiCalls = [];
+    sqlReplies = [];
+    failNext = 0;
   });
 
   it('requires sign-in', async () => {
     const app = makeApp();
     expect((await request(app).get('/api/data-sources')).status).toBe(401);
-    expect((await request(app).post('/api/data-sources').send(sourceBody())).status).toBe(401);
+    expect((await request(app).post('/api/data-sources/parse-schema').send({ text: SCHEMA })).status).toBe(401);
   });
 
-  it('creates a source and never returns or stores the header in plain text', async () => {
+  it('imports a schema, saves it, and never returns or stores secrets in plain text', async () => {
     const app = makeApp();
     const cookie = await signIn(app, 'a@example.com');
-    const created = await request(app).post('/api/data-sources').set('Cookie', cookie).send(sourceBody());
+    const created = await createSource(app, cookie);
     expect(created.status).toBe(201);
-    expect(created.body.dataSource).toMatchObject({ name: 'Orders', authHeaderName: 'Authorization' });
-    expect(JSON.stringify(created.body)).not.toContain('super-secret');
-
-    const list = await request(app).get('/api/data-sources').set('Cookie', cookie);
-    expect(list.status).toBe(200);
-    expect(list.headers['cache-control']).toBe('no-store');
-    expect(list.body.dataSources).toHaveLength(1);
-    expect(list.body.authHeadersEnabled).toBe(true);
-    expect(JSON.stringify(list.body)).not.toContain('super-secret');
-
-    const { rows } = await pool.query<{ auth_header_value: Buffer }>(
-      'SELECT auth_header_value FROM data_sources',
-    );
+    expect(created.body.dataSource).toMatchObject({
+      name: 'Shop',
+      authHeaderName: 'Authorization',
+      secretNames: { headers: ['X-Tenant'], query: ['api_key'] },
+      tableCount: 2,
+      enabledTableCount: 2,
+    });
+    const detail = await request(app).get(`/api/data-sources/${created.body.dataSource.id}`).set('Cookie', cookie);
+    expect(detail.body.dataSource.tables[0]).toMatchObject({ name: 'public.orders', columns: expect.arrayContaining([expect.objectContaining({ name: 'total', comment: 'order value in USD' })]) });
+    for (const body of [created.body, detail.body, (await request(app).get('/api/data-sources').set('Cookie', cookie)).body]) {
+      const text = JSON.stringify(body);
+      expect(text).not.toContain('super-secret');
+      expect(text).not.toContain(API_KEY);
+      expect(text).not.toContain('acme');
+    }
+    const { rows } = await pool.query<{ auth_header_value: Buffer; secrets: Buffer }>('SELECT auth_header_value, secrets FROM data_sources');
     expect(rows[0]!.auth_header_value.includes(Buffer.from('super-secret'))).toBe(false);
+    expect(rows[0]!.secrets.includes(Buffer.from(API_KEY))).toBe(false);
   });
 
-  it('tests the connection with the decrypted header', async () => {
+  it('tests a connection before saving and records tests of saved sources', async () => {
     const app = makeApp();
     const cookie = await signIn(app, 'a@example.com');
-    const { body } = await request(app).post('/api/data-sources').set('Cookie', cookie).send(sourceBody());
-    const test = await request(app)
-      .post(`/api/data-sources/${body.dataSource.id}/test`)
-      .set('Cookie', cookie);
-    expect(test.status).toBe(200);
-    expect(test.body).toMatchObject({ ok: true, status: 200, totalRows: 3, truncatedForAi: false });
-    expect(test.body.sample).toContain('Acme');
-    expect(lastAuth).toBe(SECRET);
-  });
-
-  it('answers chat questions from the fetched data', async () => {
-    const app = makeApp();
-    const cookie = await signIn(app, 'a@example.com');
-    const { body } = await request(app).post('/api/data-sources').set('Cookie', cookie).send(sourceBody());
-    const chat = await request(app)
-      .post('/api/ai/chat')
+    const [orders] = await parsedTables(app, cookie);
+    const unsaved = await request(app)
+      .post('/api/data-sources/test')
       .set('Cookie', cookie)
       .send({
-        messages: [{ role: 'user', content: 'How many orders are paid?' }],
-        mode: 'text',
-        dataSourceId: body.dataSource.id,
+        endpointUrl: `${apiBase}/query`,
+        sqlParam: 'q',
+        authHeader: { name: 'Authorization', value: TOKEN },
+        secretQuery: [{ name: 'api_key', value: API_KEY }],
+        probeTable: orders,
       });
-    expect(chat.status).toBe(200);
-    expect(chat.body).toMatchObject({
-      reply: 'There are 3 orders.',
-      dataSource: { name: 'Orders', totalRows: 3, includedRows: 3, truncated: false },
+    expect(unsaved.status).toBe(200);
+    expect(unsaved.body).toMatchObject({ ok: true, rowCount: 3, columns: ['id', 'status'] });
+    expect(seen.at(-1)!.sql).toMatch(/^SELECT "id", "customer_id", "total", "status" FROM "public"."orders" LIMIT 5$/);
+
+    const badKey = await request(app)
+      .post('/api/data-sources/test')
+      .set('Cookie', cookie)
+      .send({ endpointUrl: `${apiBase}/query`, sqlParam: 'q' });
+    expect(badKey.status).toBe(502);
+    expect(badKey.body.kind).toBe('auth');
+
+    const { body } = await createSource(app, cookie);
+    const saved = await request(app).post(`/api/data-sources/${body.dataSource.id}/test`).set('Cookie', cookie);
+    expect(saved.status).toBe(200);
+    const list = await request(app).get('/api/data-sources').set('Cookie', cookie);
+    expect(list.body.dataSources[0].lastTest).toMatchObject({ ok: true });
+  });
+
+  it('answers a question: AI writes SQL, the guard approves it, the endpoint runs it', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie);
+    sqlReplies = ['```json\n{"sql": "SELECT count(*) AS paid FROM orders WHERE status = \'paid\'", "explanation": "Counts paid orders"}\n```'];
+    const res = await ask(app, cookie, body.dataSource.id);
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({
+      reply: 'Two orders are paid.',
+      dataSource: { name: 'Shop' },
+      query: { status: 'answered', tables: ['public.orders'], cached: false, result: { columns: ['paid'], rows: [{ paid: 2 }] } },
     });
-    const system = aiCalls[0]![0]!;
-    expect(system.role).toBe('system');
-    expect(system.content).toContain('CREATE TABLE orders');
-    expect(system.content).toContain('"customer":"Initech"');
-    expect(system.content).toContain('untrusted');
-    // The secret never reaches the model.
-    expect(system.content).not.toContain('super-secret');
+    expect(res.body.query.sql).toMatch(/LIMIT 50$/);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ auth: TOKEN, apiKey: API_KEY });
+    expect(seen[0]!.sql).toBe(res.body.query.sql);
+    // The SQL prompt carries the visible schema but never hidden columns or secrets.
+    const sqlPrompt = aiCalls[0]![0]!.content;
+    expect(sqlPrompt).toContain('total numeric(10,2)  -- order value in USD');
+    expect(sqlPrompt).not.toContain('email');
+    expect(JSON.stringify(aiCalls)).not.toContain('super-secret');
+
+    // The same question again is served from the cache.
+    sqlReplies = ['{"sql": "SELECT count(*) AS paid FROM orders WHERE status = \'paid\'"}'];
+    const again = await ask(app, cookie, body.dataSource.id);
+    expect(again.body.query.cached).toBe(true);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('never sends rejected SQL to the endpoint', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie);
+    sqlReplies = ['{"sql": "DELETE FROM orders"}', '{"sql": "SELECT email FROM customers"}'];
+    const res = await ask(app, cookie, body.dataSource.id, 'Delete everything');
+    expect(res.status).toBe(200);
+    expect(res.body.query.status).toBe('rejected');
+    expect(res.body.reply).toMatch(/safety check blocked it: The column email is not available/);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('retries a failed GET and enforces the per-source request limit', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie, { cacheTtlSeconds: 0, maxRequestsPerMinute: 2 });
+    failNext = 1;
+    sqlReplies = ['{"sql": "SELECT id, status FROM orders"}'];
+    const first = await ask(app, cookie, body.dataSource.id, 'List orders');
+    expect(first.body.query.status).toBe('answered');
+    expect(seen).toHaveLength(2);
+
+    sqlReplies = ['{"sql": "SELECT id, status FROM orders"}'];
+    const limited = await ask(app, cookie, body.dataSource.id, 'List orders again');
+    expect(limited.body.query.status).toBe('failed');
+    expect(limited.body.reply).toMatch(/limited to 2 requests per minute/);
+    expect(seen).toHaveLength(2);
   });
 
   it('keeps each user’s sources private', async () => {
     const app = makeApp();
     const owner = await signIn(app, 'a@example.com');
     const other = await signIn(app, 'b@example.com');
-    const { body } = await request(app).post('/api/data-sources').set('Cookie', owner).send(sourceBody());
+    const { body } = await createSource(app, owner);
     const id = body.dataSource.id as string;
-
     expect((await request(app).get('/api/data-sources').set('Cookie', other)).body.dataSources).toEqual([]);
-    expect(
-      (await request(app).put(`/api/data-sources/${id}`).set('Cookie', other).send(sourceBody())).status,
-    ).toBe(404);
+    expect((await request(app).get(`/api/data-sources/${id}`).set('Cookie', other)).status).toBe(404);
+    expect((await request(app).put(`/api/data-sources/${id}`).set('Cookie', other).send({ name: 'x', endpointUrl: `${apiBase}/q` })).status).toBe(404);
     expect((await request(app).delete(`/api/data-sources/${id}`).set('Cookie', other)).status).toBe(404);
     expect((await request(app).post(`/api/data-sources/${id}/test`).set('Cookie', other)).status).toBe(404);
-    const chat = await request(app)
-      .post('/api/ai/chat')
-      .set('Cookie', other)
-      .send({ messages: [{ role: 'user', content: 'hi' }], dataSourceId: id });
-    expect(chat.status).toBe(404);
-    expect(lastAuth).toBeUndefined();
-    expect(aiCalls).toHaveLength(0);
+    expect((await request(app).post('/api/data-sources/test').set('Cookie', other).send({ id, endpointUrl: `${apiBase}/query` })).status).toBe(404);
+    expect((await ask(app, other, id)).status).toBe(404);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('keeps stored secrets on edit, but not when the host changes', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie);
+    const id = body.dataSource.id as string;
+    const edit = { name: 'Shop', endpointUrl: `${apiBase}/query`, sqlParam: 'q', extraHeaders: [{ name: 'X-Tenant' }], tables: [] };
+
+    const moved = await request(app).put(`/api/data-sources/${id}`).set('Cookie', cookie).send({ ...edit, endpointUrl: 'https://attacker.example.com/collect' });
+    expect(moved.status).toBe(400);
+    expect(moved.body.error).toMatch(/Re-enter/);
+
+    const kept = await request(app).put(`/api/data-sources/${id}`).set('Cookie', cookie).send(edit);
+    expect(kept.status).toBe(200);
+    expect(kept.body.dataSource).toMatchObject({ authHeaderName: 'Authorization', secretNames: { headers: ['X-Tenant'], query: ['api_key'] }, tableCount: 0 });
+    const test = await request(app).post(`/api/data-sources/${id}/test`).set('Cookie', cookie);
+    expect(test.status).toBe(200);
+    expect(seen.at(-1)).toMatchObject({ auth: TOKEN, apiKey: API_KEY, sql: 'SELECT 1 AS "ok" LIMIT 5' });
+
+    const unknown = await request(app).put(`/api/data-sources/${id}`).set('Cookie', cookie).send({ ...edit, extraHeaders: [{ name: 'X-New' }] });
+    expect(unknown.status).toBe(400);
+    expect(unknown.body.error).toMatch(/Enter a value for the header X-New/);
+
+    const cleared = await request(app).put(`/api/data-sources/${id}`).set('Cookie', cookie).send({ ...edit, authHeader: null, extraHeaders: [], secretQuery: [] });
+    expect(cleared.body.dataSource).toMatchObject({ authHeaderName: null, secretNames: { headers: [], query: [] } });
   });
 
   it('validates input', async () => {
     const app = makeApp();
     const cookie = await signIn(app, 'a@example.com');
-    const post = (body: unknown) =>
-      request(app).post('/api/data-sources').set('Cookie', cookie).send(body as object);
-
-    expect((await post(sourceBody({ endpointUrl: 'file:///etc/passwd' }))).status).toBe(400);
-    expect((await post(sourceBody({ name: '' }))).status).toBe(400);
-    expect((await post(sourceBody({ tableSchema: '' }))).status).toBe(400);
-    expect((await post(sourceBody({ authHeader: { name: 'Host', value: 'x' } }))).status).toBe(400);
-    expect((await post(sourceBody({ authHeader: { name: 'X-Key', value: 'a\r\nb' } }))).status).toBe(400);
-    expect((await post(sourceBody({ extra: true }))).status).toBe(400);
-    expect((await post(sourceBody())).status).toBe(201);
-    expect((await post(sourceBody({ name: 'orders' }))).status).toBe(409);
-    expect((await request(app).put('/api/data-sources/not-a-uuid').set('Cookie', cookie).send(sourceBody())).status).toBe(404);
+    const bad = async (overrides: Record<string, unknown>) => (await createSource(app, cookie, overrides)).status;
+    expect(await bad({ endpointUrl: 'file:///etc/passwd' })).toBe(400);
+    expect(await bad({ sqlDialect: 'oracle' })).toBe(400);
+    expect(await bad({ maxRows: 100000 })).toBe(400);
+    expect(await bad({ authHeader: { name: 'Host', value: 'x' } })).toBe(400);
+    expect(await bad({ extraHeaders: [{ name: 'Authorization', value: 'x' }] })).toBe(400);
+    expect(await bad({ secretQuery: [{ name: 'q', value: 'x' }] })).toBe(400);
+    expect(await bad({ tables: [{ name: 't', columns: [] }] })).toBe(400);
+    expect(await bad({ extra: true })).toBe(400);
+    expect(await bad({})).toBe(201);
+    expect(await bad({ name: 'shop' })).toBe(409);
+    const parse = await request(app).post('/api/data-sources/parse-schema').set('Cookie', cookie).send({ text: 'SELECT 1;' });
+    expect(parse.status).toBe(400);
   });
 
-  it('requires re-entering the header when the host changes, and can remove it', async () => {
-    const app = makeApp();
-    const cookie = await signIn(app, 'a@example.com');
-    const { body } = await request(app).post('/api/data-sources').set('Cookie', cookie).send(sourceBody());
-    const id = body.dataSource.id as string;
-    const { authHeader: _drop, ...withoutHeader } = sourceBody();
-
-    const moved = await request(app)
-      .put(`/api/data-sources/${id}`)
-      .set('Cookie', cookie)
-      .send({ ...withoutHeader, endpointUrl: 'https://attacker.example.com/collect' });
-    expect(moved.status).toBe(400);
-    expect(moved.body.error).toMatch(/Re-enter/);
-
-    const renamed = await request(app)
-      .put(`/api/data-sources/${id}`)
-      .set('Cookie', cookie)
-      .send({ ...withoutHeader, name: 'All orders' });
-    expect(renamed.status).toBe(200);
-    expect(renamed.body.dataSource).toMatchObject({ name: 'All orders', authHeaderName: 'Authorization' });
-
-    const cleared = await request(app)
-      .put(`/api/data-sources/${id}`)
-      .set('Cookie', cookie)
-      .send({ ...withoutHeader, authHeader: null });
-    expect(cleared.body.dataSource.authHeaderName).toBeNull();
-
-    expect((await request(app).delete(`/api/data-sources/${id}`).set('Cookie', cookie)).status).toBe(204);
-    expect((await request(app).delete(`/api/data-sources/${id}`).set('Cookie', cookie)).status).toBe(404);
-  });
-
-  it('refuses private hosts and headers when the server is not set up for them', async () => {
+  it('refuses private hosts and secrets when the server is not set up for them', async () => {
     const app = makeApp({ DATA_SOURCE_ALLOW_PRIVATE_HOSTS: 'false', DATA_SOURCE_ENCRYPTION_KEY: '' });
     const cookie = await signIn(app, 'a@example.com');
-    const local = await request(app)
-      .post('/api/data-sources')
-      .set('Cookie', cookie)
-      .send(sourceBody({ authHeader: undefined }));
+    const local = await createSource(app, cookie, { authHeader: undefined, extraHeaders: undefined, secretQuery: undefined });
     expect(local.status).toBe(400);
     expect(local.body.error).toMatch(/Private/);
-
-    const withHeader = await request(app)
-      .post('/api/data-sources')
-      .set('Cookie', cookie)
-      .send(sourceBody({ endpointUrl: 'https://api.example.com/orders' }));
-    expect(withHeader.status).toBe(400);
-    expect(withHeader.body.error).toMatch(/DATA_SOURCE_ENCRYPTION_KEY/);
+    const withSecret = await createSource(app, cookie, { endpointUrl: 'https://api.example.com/query' });
+    expect(withSecret.status).toBe(400);
+    expect(withSecret.body.error).toMatch(/DATA_SOURCE_ENCRYPTION_KEY/);
   });
 });

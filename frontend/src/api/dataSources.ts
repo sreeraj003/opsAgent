@@ -1,93 +1,172 @@
 import { ApiError, requestJson } from './client'
 
+export type SqlDialect = 'postgresql' | 'mysql' | 'mariadb' | 'sqlite' | 'transactsql'
+
+export const DIALECT_LABELS: Record<SqlDialect, string> = {
+  postgresql: 'PostgreSQL',
+  mysql: 'MySQL',
+  mariadb: 'MariaDB',
+  sqlite: 'SQLite',
+  transactsql: 'SQL Server',
+}
+
+export type Column = { name: string; type: string; comment: string; hidden: boolean }
+export type ForeignKey = { columns: string[]; refTable: string; refColumns: string[] }
+export type Table = {
+  name: string
+  description: string
+  enabled: boolean
+  columns: Column[]
+  foreignKeys: ForeignKey[]
+}
+
 export type DataSource = {
   id: string
   name: string
   description: string
-  tableSchema: string
   endpointUrl: string
-  /** Name of the stored auth header; its value is never sent to the browser. */
+  sqlParam: string
+  sqlDialect: SqlDialect
+  maxRows: number
+  /** Only names are ever sent to the browser, never secret values. */
   authHeaderName: string | null
+  secretNames: { headers: string[]; query: string[] }
+  timeoutMs: number | null
+  cacheTtlSeconds: number
+  maxRequestsPerMinute: number
+  tableCount: number
+  enabledTableCount: number
+  lastTest: { at: string; ok: boolean; message: string } | null
   createdAt: string
   updatedAt: string
 }
 
-export type DataSourceLimits = {
-  maxSources: number
-  nameChars: number
-  descriptionChars: number
-  schemaChars: number
-  urlChars: number
-  headerValueChars: number
-}
+export type DataSourceDetail = DataSource & { tables: Table[] }
 
 export type DataSourceList = {
   dataSources: DataSource[]
-  authHeadersEnabled: boolean
-  limits: DataSourceLimits
+  secretsEnabled: boolean
+  privateHostsAllowed: boolean
+  dialects: SqlDialect[]
+  defaults: { timeoutMs: number; maxRows: number; cacheTtlSeconds: number; maxRequestsPerMinute: number }
+  limits: {
+    maxSources: number
+    nameChars: number
+    descriptionChars: number
+    urlChars: number
+    headerValueChars: number
+    maxExtraHeaders: number
+    maxSecretQuery: number
+    maxTables: number
+    schemaImportBytes: number
+  }
 }
 
-export type DataSourceInput = {
+/** A secret name with an optional new value; no value keeps the saved one. */
+export type SecretInput = { name: string; value?: string }
+
+export type ConnectionInput = {
+  endpointUrl: string
+  sqlParam: string
+  sqlDialect: SqlDialect
+  maxRows: number
+  /** Omit to keep the saved header, null to remove it. */
+  authHeader?: { name: string; value: string } | null
+  extraHeaders?: SecretInput[]
+  secretQuery?: SecretInput[]
+  timeoutMs: number | null
+  cacheTtlSeconds: number
+  maxRequestsPerMinute: number
+}
+
+export type DataSourceInput = ConnectionInput & {
   name: string
   description: string
-  tableSchema: string
-  endpointUrl: string
-  /** Omit to keep the stored header, null to remove it. */
-  authHeader?: { name: string; value: string } | null
+  tables: Table[]
 }
 
 export type ConnectionTest = {
   ok: true
+  sql: string
   status: number
-  bytes: number
   latencyMs: number
-  totalRows: number | null
-  includedRows: number | null
-  truncatedForAi: boolean
-  sample: string
+  attempts: number
+  bytes: number
+  rowCount: number
+  columns: string[]
+  rows: Record<string, unknown>[]
+  message: string
 }
 
-// The backend's endpoint timeout is at most 10 s.
-const TEST_TIMEOUT_MS = 15_000
+const SLOW_TIMEOUT_MS = 45_000
 
 /** Prefers the backend's explanation (e.g. which field is invalid). */
 export function describeError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
     if (err.serverMessage) return err.serverMessage
     if (err.status === 401) return 'Your session has ended. Reload the page and sign in again.'
+    if (err.status === 413) return 'That is too large to send. Import a smaller schema export.'
     if (err.status === 429) return 'Too many requests. Wait a moment and try again.'
     return err.status ? fallback : err.message
   }
   return fallback
 }
 
+const path = (id: string) => `/api/data-sources/${encodeURIComponent(id)}`
+
 export function listDataSources(signal?: AbortSignal): Promise<DataSourceList> {
   return requestJson<DataSourceList>('/api/data-sources', { signal })
+}
+
+export async function getDataSource(id: string, signal?: AbortSignal): Promise<DataSourceDetail> {
+  const { dataSource } = await requestJson<{ dataSource: DataSourceDetail }>(path(id), { signal })
+  return dataSource
 }
 
 export async function createDataSource(input: DataSourceInput): Promise<DataSource> {
   const { dataSource } = await requestJson<{ dataSource: DataSource }>('/api/data-sources', {
     method: 'POST',
     body: input,
+    timeoutMs: SLOW_TIMEOUT_MS,
   })
   return dataSource
 }
 
 export async function updateDataSource(id: string, input: DataSourceInput): Promise<DataSource> {
-  const { dataSource } = await requestJson<{ dataSource: DataSource }>(
-    `/api/data-sources/${encodeURIComponent(id)}`,
-    { method: 'PUT', body: input },
-  )
+  const { dataSource } = await requestJson<{ dataSource: DataSource }>(path(id), {
+    method: 'PUT',
+    body: input,
+    timeoutMs: SLOW_TIMEOUT_MS,
+  })
   return dataSource
 }
 
 export function deleteDataSource(id: string): Promise<void> {
-  return requestJson<void>(`/api/data-sources/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  return requestJson<void>(path(id), { method: 'DELETE' })
 }
 
-export function testDataSource(id: string): Promise<ConnectionTest> {
-  return requestJson<ConnectionTest>(`/api/data-sources/${encodeURIComponent(id)}/test`, {
+export function testSavedDataSource(id: string): Promise<ConnectionTest> {
+  return requestJson<ConnectionTest>(`${path(id)}/test`, { method: 'POST', timeoutMs: SLOW_TIMEOUT_MS })
+}
+
+export function testConnection(
+  input: ConnectionInput & { id?: string; probeTable?: Table },
+): Promise<ConnectionTest> {
+  return requestJson<ConnectionTest>('/api/data-sources/test', {
     method: 'POST',
-    timeoutMs: TEST_TIMEOUT_MS,
+    body: input,
+    timeoutMs: SLOW_TIMEOUT_MS,
   })
+}
+
+export async function parseSchema(text: string, fileName: string): Promise<Table[]> {
+  const { tables } = await requestJson<{ tables: Omit<Table, 'enabled'>[] }>(
+    '/api/data-sources/parse-schema',
+    { method: 'POST', body: { text, fileName }, timeoutMs: SLOW_TIMEOUT_MS },
+  )
+  return tables.map((t) => ({
+    ...t,
+    enabled: true,
+    columns: t.columns.map((c) => ({ ...c, hidden: false })),
+  }))
 }

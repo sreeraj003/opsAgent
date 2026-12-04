@@ -9,12 +9,24 @@ export type FetchErrorKind =
   | 'blocked_host'
   | 'timeout'
   | 'too_large'
+  | 'auth'
+  | 'not_found'
+  | 'rate_limited'
+  | 'server_error'
   | 'http_status'
   | 'redirect'
   | 'not_json'
   | 'network'
   | 'aborted'
-  | 'config';
+  | 'config'
+  | 'source_rate_limited';
+
+/** Failures worth another attempt for an idempotent GET. */
+export const RETRYABLE_KINDS: ReadonlySet<FetchErrorKind> = new Set([
+  'network',
+  'rate_limited',
+  'server_error',
+]);
 
 /**
  * A failed data source fetch. `message` is written for the data source's
@@ -24,13 +36,51 @@ export type FetchErrorKind =
 export class DataFetchError extends Error {
   readonly kind: FetchErrorKind;
   readonly upstreamStatus: number | undefined;
+  /** Server-requested wait (Retry-After), when it sent one. */
+  readonly retryAfterMs: number | undefined;
 
-  constructor(kind: FetchErrorKind, message: string, status?: number) {
+  constructor(kind: FetchErrorKind, message: string, status?: number, retryAfterMs?: number) {
     super(message);
     this.name = 'DataFetchError';
     this.kind = kind;
     this.upstreamStatus = status;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+function parseRetryAfter(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
+/** Maps a non-2xx status to an error that says what to check. */
+export function errorForStatus(status: number, retryAfter?: string): DataFetchError {
+  const wait = parseRetryAfter(retryAfter);
+  if (status === 401 || status === 403) {
+    return new DataFetchError(
+      'auth',
+      `The server rejected the credentials (HTTP ${status}). Check the auth header and secret parameters`,
+      status,
+    );
+  }
+  if (status === 404 || status === 410) {
+    return new DataFetchError('not_found', `The endpoint was not found (HTTP ${status}). Check the URL`, status);
+  }
+  if (status === 429) {
+    return new DataFetchError(
+      'rate_limited',
+      'The server is rate limiting requests (HTTP 429). Try again shortly, or raise the cache time',
+      status,
+      wait,
+    );
+  }
+  if (status >= 500) {
+    return new DataFetchError('server_error', `The server had an error (HTTP ${status})`, status, wait);
+  }
+  return new DataFetchError('http_status', `The server rejected the request (HTTP ${status})`, status);
 }
 
 export type FetchOptions = {
@@ -106,7 +156,8 @@ function readBody(response: IncomingMessage, maxBytes: number): Promise<Buffer> 
 export async function fetchDataSource(rawUrl: string, options: FetchOptions): Promise<FetchResult> {
   let url: URL;
   try {
-    url = parseEndpointUrl(rawUrl, { allowPrivateHosts: options.allowPrivateHosts });
+    // Generous: the SQL travels in the query string.
+    url = parseEndpointUrl(rawUrl, { allowPrivateHosts: options.allowPrivateHosts, maxLength: 32_768 });
   } catch (err) {
     throw new DataFetchError('invalid_url', err instanceof Error ? err.message : 'Invalid URL');
   }
@@ -130,7 +181,10 @@ export async function fetchDataSource(rawUrl: string, options: FetchOptions): Pr
       return new DataFetchError('network', 'The endpoint host name could not be found');
     }
     if (code === 'ECONNREFUSED') {
-      return new DataFetchError('network', 'The endpoint refused the connection');
+      return new DataFetchError('network', 'The endpoint refused the connection. Is the server running?');
+    }
+    if (code === 'ECONNRESET' || code === 'EPIPE') {
+      return new DataFetchError('network', 'The connection to the endpoint was reset');
     }
     if (typeof code === 'string' && (code.startsWith('ERR_TLS') || code.includes('CERT'))) {
       return new DataFetchError('network', 'The endpoint has an invalid TLS certificate');
@@ -173,7 +227,8 @@ export async function fetchDataSource(rawUrl: string, options: FetchOptions): Pr
       );
     }
     if (status < 200 || status >= 300) {
-      throw new DataFetchError('http_status', `The endpoint answered HTTP ${status}`, status);
+      const retryAfter = response.headers['retry-after'];
+      throw errorForStatus(status, Array.isArray(retryAfter) ? retryAfter[0] : retryAfter);
     }
     const declared = Number(response.headers['content-length']);
     if (Number.isFinite(declared) && declared > options.maxResponseBytes) {

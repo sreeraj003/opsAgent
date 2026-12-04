@@ -59,6 +59,8 @@ services:
       # private/localhost endpoints are refused unless explicitly allowed.
       DATA_SOURCE_ENCRYPTION_KEY: ${DATA_SOURCE_ENCRYPTION_KEY:-}
       DATA_SOURCE_ALLOW_PRIVATE_HOSTS: ${DATA_SOURCE_ALLOW_PRIVATE_HOSTS:-false}
+      DATA_SOURCE_TIMEOUT_MS: ${DATA_SOURCE_TIMEOUT_MS:-15000}
+      DATA_SOURCE_MAX_RETRIES: ${DATA_SOURCE_MAX_RETRIES:-2}
     # Lets a local API on the host be reached as host.docker.internal (still
     # subject to DATA_SOURCE_ALLOW_PRIVATE_HOSTS).
     extra_hosts:

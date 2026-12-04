@@ -90,8 +90,11 @@ const LOCAL_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', 
  * Hostnames are only checked by name here; their addresses are checked when
  * the fetcher connects.
  */
-export function parseEndpointUrl(raw: string, options: { allowPrivateHosts: boolean }): URL {
-  if (raw.length > MAX_URL_LENGTH) throw new EndpointUrlError('The URL is too long');
+export function parseEndpointUrl(
+  raw: string,
+  options: { allowPrivateHosts: boolean; maxLength?: number },
+): URL {
+  if (raw.length > (options.maxLength ?? MAX_URL_LENGTH)) throw new EndpointUrlError('The URL is too long');
   let url: URL;
   try {
     url = new URL(raw);

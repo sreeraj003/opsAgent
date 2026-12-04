@@ -13,18 +13,31 @@ export type ChatTurn = {
   content: string
 }
 
-export type DataSourceUsage = {
-  name: string
-  totalRows: number | null
-  includedRows: number | null
-  truncated: boolean
+/** How the assistant used a data source to answer one question. */
+export type DataQuery = {
+  /** answered: rows came back; no_query: no SQL was needed; rejected: the safety check refused the SQL; failed: the endpoint call failed. */
+  status: 'answered' | 'no_query' | 'rejected' | 'failed'
+  sql: string | null
+  tables: string[]
+  result: {
+    columns: string[]
+    /** A preview of the rows the answer used. */
+    rows: Record<string, unknown>[]
+    totalRows: number
+    returnedRows: number
+    truncated: boolean
+  } | null
+  cached: boolean
 }
+
+export type DataSourceUsage = { name: string; query: DataQuery }
 
 export type ChatReply = {
   reply: string
   model: string
-  /** Present when the answer was grounded in a data source. */
-  dataSource?: DataSourceUsage
+  /** Present when the question went to a data source. */
+  dataSource?: { name: string }
+  query?: DataQuery
 }
 
 /** Must match the backend's CHAT_LIMITS (backend/src/ai/chat.ts). */
@@ -34,9 +47,9 @@ export const CHAT_LIMITS = {
   maxTotalChars: 16_000,
 } as const
 
-// The backend allows up to 10 s for a data source fetch plus 20 s for the AI,
-// within its 30 s request timeout; allow for the proxy on top.
-const CHAT_TIMEOUT_MS = 35_000
+// A data question can take several AI calls (write SQL, maybe repair it,
+// answer) plus the endpoint call with retries; the proxy allows 120 s.
+const CHAT_TIMEOUT_MS = 100_000
 
 export function fetchAiStatus(signal?: AbortSignal): Promise<AiStatus> {
   return requestJson<AiStatus>('/api/ai/status', { signal })

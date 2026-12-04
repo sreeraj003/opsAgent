@@ -3,40 +3,58 @@ import { Router, type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { requireAuth } from '../auth/session.js';
 import type { Config } from '../config.js';
-import { extractRows, snapshotData } from '../dataSources/context.js';
-import { encryptSecret, secretContext } from '../dataSources/crypto.js';
+import type { QueryExecutor } from '../dataSources/executor.js';
 import { DataFetchError } from '../dataSources/fetcher.js';
-import { fetchRecord, isInsecureAuth } from '../dataSources/service.js';
+import { SchemaParseError, parseSchemaText } from '../dataSources/schemaParser.js';
+import {
+  InputError,
+  buildConnection,
+  connectionForRecord,
+  normalizeEndpoint,
+  resolveSecrets,
+  toStoredFields,
+} from '../dataSources/service.js';
+import { SQL_DIALECTS, SqlGuardError, guardSql, quoteIdent, type SqlDialect } from '../dataSources/sqlGuard.js';
 import {
   DuplicateNameError,
   createDataSource,
   deleteDataSource,
   getDataSource,
   listDataSources,
+  recordTestResult,
   updateDataSource,
+  type StoredTable,
 } from '../dataSources/store.js';
-import { EndpointUrlError, parseEndpointUrl } from '../dataSources/urlGuard.js';
 import {
   LIMITS,
   UUID_PATTERN,
-  createDataSourceSchema,
-  updateDataSourceSchema,
-  type DataSourceInput,
+  dataSourceSchema,
+  parseSchemaRequest,
+  testConfigSchema,
 } from '../dataSources/validation.js';
 import type { Pool } from '../db/pool.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 
-const SAMPLE_ROWS = 3;
-const SAMPLE_CHARS = 2_000;
+const PROBE_ROWS = 5;
+const PROBE_COLUMNS = 8;
 
-class InputError extends Error {}
+/** The read-only query a connection test sends: a few rows of one table, or SELECT 1. */
+function probeQuery(table: Pick<StoredTable, 'name' | 'columns'> | undefined, dialect: SqlDialect) {
+  if (!table) return { sql: 'SELECT 1 AS ok', allowed: [] };
+  const visible = table.columns.filter((c) => !('hidden' in c) || !c.hidden).slice(0, PROBE_COLUMNS);
+  const sql = `SELECT ${visible.map((c) => quoteIdent(c.name, dialect)).join(', ')} FROM ${quoteIdent(table.name, dialect)}`;
+  return {
+    sql,
+    allowed: [{ name: table.name, columns: new Set(visible.map((c) => c.name.toLowerCase())), hiddenColumns: new Set<string>() }],
+  };
+}
 
 /**
- * Settings > Data sources: CRUD for the signed-in user's own GET endpoints,
- * plus a connection test. Every query is scoped to req.user.id, so one user
- * can never read, change or fetch another user's source.
+ * Settings > Data sources: the signed-in user's connections to SQL-over-GET
+ * endpoints, their registered tables, schema import and connection tests.
+ * Every query is scoped to req.user.id.
  */
-export function dataSourcesRouter(pool: Pool, config: Config): Router {
+export function dataSourcesRouter(pool: Pool, config: Config, executor: QueryExecutor): Router {
   const router = Router();
   const settings = config.dataSources;
 
@@ -46,7 +64,6 @@ export function dataSourcesRouter(pool: Pool, config: Config): Router {
     next();
   });
 
-  /** Unknown or malformed ids get the same 404 as another user's id. */
   function sourceId(req: Request, res: Response): string | undefined {
     const id = req.params.id;
     if (typeof id === 'string' && UUID_PATTERN.test(id)) return id.toLowerCase();
@@ -54,35 +71,8 @@ export function dataSourcesRouter(pool: Pool, config: Config): Router {
     return undefined;
   }
 
-  /** Validates the URL and auth header rules shared by create and update. */
-  function checkInput(input: DataSourceInput, keepsStoredAuth: boolean): string {
-    let url: URL;
-    try {
-      url = parseEndpointUrl(input.endpointUrl, { allowPrivateHosts: settings.allowPrivateHosts });
-    } catch (err) {
-      throw new InputError(err instanceof EndpointUrlError ? err.message : 'Invalid endpoint URL');
-    }
-    const endpointUrl = url.toString();
-    if (input.authHeader && !settings.encryptionKey) {
-      throw new InputError(
-        'Auth headers are turned off: the server needs DATA_SOURCE_ENCRYPTION_KEY to store them',
-      );
-    }
-    if ((input.authHeader || keepsStoredAuth) && isInsecureAuth(endpointUrl, settings)) {
-      throw new InputError('Auth headers are only sent to https:// endpoints');
-    }
-    return endpointUrl;
-  }
-
-  function encryptHeader(userId: string, id: string, header: { name: string; value: string }) {
-    return {
-      name: header.name,
-      value: encryptSecret(settings.encryptionKey!, header.value, secretContext(userId, id)),
-    };
-  }
-
-  function sendInputError(res: Response, err: unknown): boolean {
-    if (err instanceof InputError) {
+  function sendKnownError(res: Response, err: unknown): boolean {
+    if (err instanceof InputError || err instanceof SchemaParseError || err instanceof SqlGuardError) {
       res.status(400).json({ error: err.message });
       return true;
     }
@@ -98,23 +88,63 @@ export function dataSourcesRouter(pool: Pool, config: Config): Router {
     asyncHandler(async (req, res) => {
       res.json({
         dataSources: await listDataSources(pool, req.user!.id),
-        authHeadersEnabled: settings.encryptionKey !== undefined,
+        secretsEnabled: settings.encryptionKey !== undefined,
+        privateHostsAllowed: settings.allowPrivateHosts,
+        dialects: SQL_DIALECTS,
+        defaults: { timeoutMs: settings.timeoutMs, maxRows: 200, cacheTtlSeconds: 60, maxRequestsPerMinute: 30 },
         limits: {
           maxSources: LIMITS.maxSourcesPerUser,
           nameChars: LIMITS.nameChars,
           descriptionChars: LIMITS.descriptionChars,
-          schemaChars: LIMITS.schemaChars,
           urlChars: LIMITS.urlChars,
           headerValueChars: LIMITS.headerValueChars,
+          maxExtraHeaders: LIMITS.maxExtraHeaders,
+          maxSecretQuery: LIMITS.maxSecretQuery,
+          maxTables: LIMITS.maxTables,
+          schemaImportBytes: LIMITS.schemaImportChars,
         },
       });
+    }),
+  );
+
+  /** Full detail for the edit form (tables included, secret values never). */
+  router.get(
+    '/:id',
+    asyncHandler(async (req, res) => {
+      const id = sourceId(req, res);
+      if (!id) return;
+      const record = await getDataSource(pool, req.user!.id, id);
+      if (!record) {
+        res.status(404).json({ error: 'Data source not found' });
+        return;
+      }
+      const { authHeaderValue: _a, secrets: _s, userId: _u, ...detail } = record;
+      res.json({ dataSource: detail });
+    }),
+  );
+
+  /** Reads tables out of an exported schema. Nothing is saved or executed. */
+  router.post(
+    '/parse-schema',
+    asyncHandler(async (req, res) => {
+      const parsed = parseSchemaRequest.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request' });
+        return;
+      }
+      try {
+        const tables = parseSchemaText(parsed.data.text, parsed.data.fileName);
+        res.json({ tables });
+      } catch (err) {
+        if (!sendKnownError(res, err)) throw err;
+      }
     }),
   );
 
   router.post(
     '/',
     asyncHandler(async (req, res) => {
-      const parsed = createDataSourceSchema.safeParse(req.body);
+      const parsed = dataSourceSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request' });
         return;
@@ -122,26 +152,23 @@ export function dataSourcesRouter(pool: Pool, config: Config): Router {
       const userId = req.user!.id;
       const id = randomUUID();
       try {
-        const endpointUrl = checkInput(parsed.data, false);
-        const { authHeader, ...rest } = parsed.data;
+        const endpointUrl = normalizeEndpoint(parsed.data.endpointUrl, settings);
+        const secrets = resolveSecrets(parsed.data, endpointUrl, null, settings);
         const created = await createDataSource(
           pool,
           userId,
           id,
-          { ...rest, endpointUrl },
-          authHeader ? encryptHeader(userId, id, authHeader) : null,
+          toStoredFields(parsed.data, endpointUrl, secrets, userId, id, settings),
           LIMITS.maxSourcesPerUser,
         );
         if (!created) {
-          res
-            .status(409)
-            .json({ error: `You can have at most ${LIMITS.maxSourcesPerUser} data sources` });
+          res.status(409).json({ error: `You can have at most ${LIMITS.maxSourcesPerUser} data sources` });
           return;
         }
-        req.log.info({ dataSourceId: id }, 'Data source created');
+        req.log.info({ dataSourceId: id, tables: parsed.data.tables.length }, 'Data source created');
         res.status(201).json({ dataSource: created });
       } catch (err) {
-        if (!sendInputError(res, err)) throw err;
+        if (!sendKnownError(res, err)) throw err;
       }
     }),
   );
@@ -151,7 +178,7 @@ export function dataSourcesRouter(pool: Pool, config: Config): Router {
     asyncHandler(async (req, res) => {
       const id = sourceId(req, res);
       if (!id) return;
-      const parsed = updateDataSourceSchema.safeParse(req.body);
+      const parsed = dataSourceSchema.safeParse(req.body);
       if (!parsed.success) {
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request' });
         return;
@@ -162,34 +189,24 @@ export function dataSourcesRouter(pool: Pool, config: Config): Router {
         res.status(404).json({ error: 'Data source not found' });
         return;
       }
-      const { authHeader, ...rest } = parsed.data;
-      const keepsStoredAuth = authHeader === undefined && existing.authHeaderName !== null;
       try {
-        const endpointUrl = checkInput(parsed.data, keepsStoredAuth);
-        // A stored secret must never follow the URL to a new host without
-        // the user typing it again.
-        if (keepsStoredAuth && new URL(endpointUrl).origin !== new URL(existing.endpointUrl).origin) {
-          throw new InputError('Re-enter the auth header value when you change the endpoint host');
-        }
+        const endpointUrl = normalizeEndpoint(parsed.data.endpointUrl, settings);
+        const secrets = resolveSecrets(parsed.data, endpointUrl, existing, settings);
         const updated = await updateDataSource(
           pool,
           userId,
           id,
-          { ...rest, endpointUrl },
-          authHeader === undefined
-            ? undefined
-            : authHeader === null
-              ? null
-              : encryptHeader(userId, id, authHeader),
+          toStoredFields(parsed.data, endpointUrl, secrets, userId, id, settings),
         );
         if (!updated) {
           res.status(404).json({ error: 'Data source not found' });
           return;
         }
-        req.log.info({ dataSourceId: id }, 'Data source updated');
+        executor.invalidate(id);
+        req.log.info({ dataSourceId: id, tables: parsed.data.tables.length }, 'Data source updated');
         res.json({ dataSource: updated });
       } catch (err) {
-        if (!sendInputError(res, err)) throw err;
+        if (!sendKnownError(res, err)) throw err;
       }
     }),
   );
@@ -203,12 +220,13 @@ export function dataSourcesRouter(pool: Pool, config: Config): Router {
         res.status(404).json({ error: 'Data source not found' });
         return;
       }
+      executor.invalidate(id);
       req.log.info({ dataSourceId: id }, 'Data source deleted');
       res.status(204).end();
     }),
   );
 
-  // Each test makes an outbound request, so it is limited per user.
+  // Each test calls the external server, so it is limited per user.
   const testLimiter = rateLimit({
     windowMs: settings.testRateLimit.windowMs,
     limit: settings.testRateLimit.max,
@@ -218,7 +236,89 @@ export function dataSourcesRouter(pool: Pool, config: Config): Router {
     message: { error: 'Too many connection tests. Wait a moment and try again.' },
   });
 
-  /** Calls the endpoint once and reports what the assistant would see. */
+  async function runProbe(
+    req: Request,
+    res: Response,
+    connection: Parameters<QueryExecutor['run']>[0],
+    dialect: SqlDialect,
+    table: Pick<StoredTable, 'name' | 'columns'> | undefined,
+  ): Promise<{ ok: boolean; message: string } | undefined> {
+    const probe = probeQuery(table, dialect);
+    const { sql } = guardSql(probe.sql, { dialect, tables: probe.allowed, maxRows: PROBE_ROWS });
+    const started = Date.now();
+    try {
+      const { result, stats } = await executor.run(connection, sql, { useCache: false });
+      const latencyMs = Date.now() - started;
+      req.log.info(
+        { dataSourceKey: connection.key, status: result.status, bytes: result.bytes, attempts: stats.attempts, latencyMs },
+        'Data source test succeeded',
+      );
+      const message = `HTTP ${result.status}, ${result.totalRows} row(s) in ${latencyMs} ms`;
+      res.json({
+        ok: true,
+        sql,
+        status: result.status,
+        latencyMs,
+        attempts: stats.attempts,
+        bytes: result.bytes,
+        rowCount: result.totalRows,
+        columns: result.columns,
+        rows: result.rows.slice(0, PROBE_ROWS),
+        message,
+      });
+      return { ok: true, message };
+    } catch (err) {
+      if (err instanceof DataFetchError) {
+        req.log.warn(
+          { dataSourceKey: connection.key, fetchErrorKind: err.kind, upstreamStatus: err.upstreamStatus },
+          'Data source test failed',
+        );
+        res.status(502).json({ error: err.message, kind: err.kind, sql });
+        return { ok: false, message: err.message };
+      }
+      throw err;
+    }
+  }
+
+  /** Tests a connection from the form, before saving. Blank secrets reuse the stored ones. */
+  router.post(
+    '/test',
+    testLimiter,
+    asyncHandler(async (req, res) => {
+      const parsed = testConfigSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request' });
+        return;
+      }
+      const userId = req.user!.id;
+      const existing = parsed.data.id ? await getDataSource(pool, userId, parsed.data.id.toLowerCase()) : null;
+      if (parsed.data.id && !existing) {
+        res.status(404).json({ error: 'Data source not found' });
+        return;
+      }
+      try {
+        const endpointUrl = normalizeEndpoint(parsed.data.endpointUrl, settings);
+        const secrets = resolveSecrets(parsed.data, endpointUrl, existing, settings);
+        const connection = buildConnection(
+          {
+            ...parsed.data,
+            endpointUrl,
+            // Shares the source's outbound budget when it exists.
+            key: existing?.id ?? `test:${userId}`,
+            version: 'test',
+            cacheTtlSeconds: 0,
+          },
+          secrets,
+          settings,
+        );
+        await runProbe(req, res, connection, parsed.data.sqlDialect as SqlDialect, parsed.data.probeTable);
+      } catch (err) {
+        if (!sendKnownError(res, err)) throw err;
+      }
+    }),
+  );
+
+  /** Tests a saved source and records the result for the list. */
   router.post(
     '/:id/test',
     testLimiter,
@@ -230,39 +330,19 @@ export function dataSourcesRouter(pool: Pool, config: Config): Router {
         res.status(404).json({ error: 'Data source not found' });
         return;
       }
-      const started = Date.now();
+      let outcome: { ok: boolean; message: string } | undefined;
       try {
-        const result = await fetchRecord(record, settings);
-        const snapshot = snapshotData(result.data, settings.maxPromptChars);
-        const rows = extractRows(result.data);
-        const sampleSource = rows ? rows.slice(0, SAMPLE_ROWS) : result.data;
-        const sampleText = JSON.stringify(sampleSource, null, 2) ?? 'null';
-        req.log.info(
-          { dataSourceId: id, status: result.status, bytes: result.bytes, latencyMs: Date.now() - started },
-          'Data source test succeeded',
-        );
-        res.json({
-          ok: true,
-          status: result.status,
-          bytes: result.bytes,
-          latencyMs: Date.now() - started,
-          totalRows: snapshot.totalRows ?? null,
-          includedRows: snapshot.includedRows ?? null,
-          truncatedForAi: snapshot.truncated,
-          sample:
-            sampleText.length > SAMPLE_CHARS ? `${sampleText.slice(0, SAMPLE_CHARS)}…` : sampleText,
-        });
+        const connection = connectionForRecord(record, settings);
+        outcome = await runProbe(req, res, connection, record.sqlDialect, record.tables.find((t) => t.enabled));
       } catch (err) {
         if (err instanceof DataFetchError) {
-          req.log.warn(
-            { dataSourceId: id, fetchErrorKind: err.kind, upstreamStatus: err.upstreamStatus },
-            'Data source test failed',
-          );
-          res.status(502).json({ error: err.message });
-          return;
+          res.status(502).json({ error: err.message, kind: err.kind });
+          outcome = { ok: false, message: err.message };
+        } else if (!sendKnownError(res, err)) {
+          throw err;
         }
-        throw err;
       }
+      if (outcome) await recordTestResult(pool, req.user!.id, id, outcome.ok, outcome.message);
     }),
   );
 
