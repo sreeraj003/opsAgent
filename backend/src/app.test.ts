@@ -4,13 +4,24 @@ import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createApp } from './app.js';
 import { loadConfig } from './config.js';
+import { createPool } from './db/pool.js';
 
 const silentLogger = pino({ level: 'silent' });
+const DATABASE_URL = 'postgres://user:pass@127.0.0.1:1/unused';
 
+// These tests never reach the database: the pool connects lazily and the
+// routes exercised here do not query it.
 function makeApp(env: NodeJS.ProcessEnv = {}) {
+  const config = loadConfig({
+    NODE_ENV: 'test',
+    CORS_ORIGINS: 'http://localhost:5173',
+    DATABASE_URL,
+    ...env,
+  });
   return createApp(
-    loadConfig({ NODE_ENV: 'test', CORS_ORIGINS: 'http://localhost:5173', ...env }),
+    config,
     silentLogger,
+    createPool({ databaseUrl: config.databaseUrl, max: 1 }, silentLogger),
   );
 }
 
@@ -45,6 +56,37 @@ describe('CORS', () => {
   it('does not allow an unlisted origin', async () => {
     const res = await request(makeApp()).get('/api/health').set('Origin', 'https://evil.example');
     expect(res.headers['access-control-allow-origin']).toBeUndefined();
+  });
+});
+
+describe('origin check', () => {
+  it('rejects a state-changing request from an untrusted origin', async () => {
+    const res = await request(makeApp())
+      .post('/api/auth/logout')
+      .set('Origin', 'https://evil.example');
+    expect(res.status).toBe(403);
+  });
+
+  it('allows a configured origin to reach the route', async () => {
+    const res = await request(makeApp())
+      .post('/api/health')
+      .set('Origin', 'http://localhost:5173');
+    expect(res.status).toBe(404);
+  });
+});
+
+describe('auth without a session', () => {
+  it('returns 401 from /api/auth/me', async () => {
+    const res = await request(makeApp()).get('/api/auth/me');
+    expect(res.status).toBe(401);
+    expect(res.headers['cache-control']).toBe('no-store');
+  });
+
+  it('rejects an invalid login body with 400 before touching the database', async () => {
+    const res = await request(makeApp())
+      .post('/api/auth/login')
+      .send({ email: 'not-an-email', password: 'x' });
+    expect(res.status).toBe(400);
   });
 });
 
@@ -99,20 +141,35 @@ describe('rate limiting', () => {
 
 describe('loadConfig', () => {
   it('applies defaults', () => {
-    const config = loadConfig({});
+    const config = loadConfig({ DATABASE_URL });
     expect(config.port).toBe(4000);
     expect(config.corsOrigins).toEqual([]);
+    expect(config.session.cookieSecure).toBe(false);
+    expect(config.session.cookieName).toBe('opsagent_session');
+  });
+
+  it('requires DATABASE_URL', () => {
+    expect(() => loadConfig({})).toThrow(/DATABASE_URL/);
+    expect(() => loadConfig({ DATABASE_URL: 'mysql://x' })).toThrow(/DATABASE_URL/);
+  });
+
+  it('uses a Secure __Host- cookie in production', () => {
+    const config = loadConfig({ DATABASE_URL, NODE_ENV: 'production' });
+    expect(config.session.cookieSecure).toBe(true);
+    expect(config.session.cookieName).toBe('__Host-opsagent_session');
   });
 
   it('rejects a wildcard CORS origin', () => {
-    expect(() => loadConfig({ CORS_ORIGINS: '*' })).toThrow(/CORS_ORIGINS/);
+    expect(() => loadConfig({ DATABASE_URL, CORS_ORIGINS: '*' })).toThrow(/CORS_ORIGINS/);
   });
 
   it('rejects an origin with a path', () => {
-    expect(() => loadConfig({ CORS_ORIGINS: 'https://a.example/path' })).toThrow(/CORS_ORIGINS/);
+    expect(() => loadConfig({ DATABASE_URL, CORS_ORIGINS: 'https://a.example/path' })).toThrow(
+      /CORS_ORIGINS/,
+    );
   });
 
   it('rejects an invalid port', () => {
-    expect(() => loadConfig({ PORT: 'abc' })).toThrow(/PORT/);
+    expect(() => loadConfig({ DATABASE_URL, PORT: 'abc' })).toThrow(/PORT/);
   });
 });

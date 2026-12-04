@@ -1,10 +1,13 @@
 import { createApp } from './app.js';
+import { deleteStaleSessions } from './auth/store.js';
 import { loadConfig } from './config.js';
+import { createPool } from './db/pool.js';
 import { createLogger } from './logger.js';
 
 const config = loadConfig();
 const logger = createLogger(config.logLevel);
-const app = createApp(config, logger);
+const pool = createPool({ databaseUrl: config.databaseUrl, max: config.dbPoolMax }, logger);
+const app = createApp(config, logger, pool);
 
 const server = app.listen(config.port, () => {
   logger.info({ port: config.port, env: config.nodeEnv }, 'Server listening');
@@ -14,14 +17,31 @@ const server = app.listen(config.port, () => {
 server.requestTimeout = 30_000;
 server.headersTimeout = 35_000;
 
+// Expired sessions are already rejected on lookup; this just keeps the table small.
+const SESSION_CLEANUP_INTERVAL_MS = 60 * 60_000;
+const cleanupTimer = setInterval(() => {
+  deleteStaleSessions(pool, config.session.idleMs)
+    .then((count) => {
+      if (count > 0) logger.info({ count }, 'Deleted stale sessions');
+    })
+    .catch((err: unknown) => logger.error({ err }, 'Session cleanup failed'));
+}, SESSION_CLEANUP_INTERVAL_MS);
+cleanupTimer.unref();
+
 function shutdown(signal: string): void {
   logger.info({ signal }, 'Shutting down');
+  clearInterval(cleanupTimer);
   server.close((err) => {
-    if (err) {
-      logger.error({ err }, 'Error during shutdown');
-      process.exit(1);
-    }
-    process.exit(0);
+    pool
+      .end()
+      .catch((poolErr: unknown) => logger.error({ err: poolErr }, 'Error closing database pool'))
+      .finally(() => {
+        if (err) {
+          logger.error({ err }, 'Error during shutdown');
+          process.exit(1);
+        }
+        process.exit(0);
+      });
   });
   // Force exit if connections do not drain in time.
   setTimeout(() => process.exit(1), 10_000).unref();

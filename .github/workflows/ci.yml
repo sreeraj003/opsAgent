@@ -20,6 +20,23 @@ jobs:
     defaults:
       run:
         working-directory: ${{ matrix.app }}
+    # Real PostgreSQL for the backend's auth integration tests.
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: opsagent
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: opsagent_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U opsagent -d opsagent_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://opsagent:ci-only-password@localhost:5432/opsagent_test
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,3 +52,14 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  docker:
+    name: docker images
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build images
+        run: POSTGRES_PASSWORD=ci-build-only docker compose build

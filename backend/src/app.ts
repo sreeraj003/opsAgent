@@ -1,14 +1,19 @@
+import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express, { type Express } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 import type { Logger } from 'pino';
 import { pinoHttp } from 'pino-http';
+import { loadSession } from './auth/session.js';
 import type { Config } from './config.js';
+import type { Pool } from './db/pool.js';
 import { errorHandler, notFound } from './middleware/errors.js';
+import { requireTrustedOrigin } from './middleware/originCheck.js';
+import { authRouter } from './routes/auth.js';
 import { healthRouter } from './routes/health.js';
 
-export function createApp(config: Config, logger: Logger): Express {
+export function createApp(config: Config, logger: Logger, pool: Pool): Express {
   const app = express();
 
   app.disable('x-powered-by');
@@ -34,11 +39,15 @@ export function createApp(config: Config, logger: Logger): Express {
     cors({
       origin: (origin, callback) => callback(null, !!origin && allowedOrigins.has(origin)),
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+      // Lets a separately hosted frontend in CORS_ORIGINS send the session
+      // cookie. Only exact listed origins ever get this.
+      credentials: true,
       maxAge: 600,
     }),
   );
 
   app.use(express.json({ limit: config.bodyLimit }));
+  app.use(cookieParser());
 
   const api = express.Router();
   api.use(
@@ -50,7 +59,10 @@ export function createApp(config: Config, logger: Logger): Express {
       message: { error: 'Too many requests' },
     }),
   );
+  api.use(requireTrustedOrigin(config.corsOrigins));
   api.use('/health', healthRouter);
+  api.use(loadSession(pool, config.session));
+  api.use('/auth', authRouter(pool, config));
   app.use('/api', api);
 
   app.use(notFound);

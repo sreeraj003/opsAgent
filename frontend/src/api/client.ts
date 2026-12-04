@@ -11,18 +11,34 @@ export class ApiError extends Error {
   }
 }
 
+type RequestOptions = {
+  method?: 'GET' | 'POST'
+  body?: unknown
+  signal?: AbortSignal
+}
+
 /**
- * Fetches JSON from the backend with a timeout. Throws ApiError with a
- * user-safe message on network failure, timeout or non-2xx status.
+ * Calls the backend with a timeout and the session cookie. Throws ApiError
+ * with a user-safe message on network failure, timeout or non-2xx status.
+ * Returns undefined for 204 responses.
  */
-export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+export async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { method = 'GET', body, signal } = options
   const timeout = AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+
+  const headers: Record<string, string> = { Accept: 'application/json' }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
 
   let response: Response
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
-      headers: { Accept: 'application/json' },
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      // Sends the HttpOnly session cookie, also when the API is on another
+      // origin listed in the backend's CORS_ORIGINS.
+      credentials: 'include',
       signal: combined,
     })
   } catch (err) {
@@ -34,5 +50,10 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T>
   if (!response.ok) {
     throw new ApiError(`The server responded with an error (${response.status}).`, response.status)
   }
+  if (response.status === 204) return undefined as T
   return (await response.json()) as T
+}
+
+export function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return requestJson<T>(path, { signal })
 }
