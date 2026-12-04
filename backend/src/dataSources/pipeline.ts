@@ -107,6 +107,9 @@ export function extractJson(content: string): Record<string, unknown> | undefine
   }
 }
 
+// Room for the query JSON; reasoning models use part of it for thinking.
+const SQL_MAX_TOKENS = 1_500;
+
 function lastQuestion(request: ChatRequest): string {
   return request.messages.at(-1)!.content;
 }
@@ -227,6 +230,26 @@ function previewRows(rows: Record<string, unknown>[]): Record<string, unknown>[]
   });
 }
 
+/**
+ * One AI call that is retried once when the reply comes back empty or cut
+ * off at the token limit (seen with larger reasoning models), with twice the
+ * token budget. `incomplete` is true when the retry did not help either.
+ */
+async function completeChat(
+  ai: AiClient,
+  messages: ChatMessage[],
+  options: { temperature: number; maxTokens?: number; signal: AbortSignal },
+): Promise<{ content: string; calls: number; incomplete: boolean }> {
+  let budget = options.maxTokens;
+  for (let call = 1; ; call++) {
+    const reply = await ai.chat(messages, { ...options, ...(budget ? { maxTokens: budget } : {}) });
+    const content = reply.content.trim();
+    const incomplete = !content || reply.finishReason === 'length';
+    if (!incomplete || call === 2) return { content, calls: call, incomplete };
+    if (budget) budget *= 2;
+  }
+}
+
 export async function answerFromData(input: PipelineInput): Promise<DataAnswer> {
   const enabled = input.source.tables.filter((t) => t.enabled);
   const base = { tablesUsed: [] as string[], result: null, exec: null, sql: null };
@@ -253,9 +276,19 @@ export async function answerFromData(input: PipelineInput): Promise<DataAnswer> 
     attempts: number,
   ): Promise<{ approved: { sql: string; tables: string[] }; explanation: string } | { done: DataAnswer }> => {
     for (let attempt = 0; attempt < attempts; attempt++) {
-      const reply = await input.ai.chat(messages, { temperature: 0, maxTokens: 800, signal: input.signal });
-      aiCalls++;
+      const reply = await completeChat(input.ai, messages, { temperature: 0, maxTokens: SQL_MAX_TOKENS, signal: input.signal });
+      aiCalls += reply.calls;
       const draft = readDraft(reply.content);
+      if (!draft.sql && !draft.explanation && reply.incomplete) {
+        return {
+          done: {
+            ...base,
+            status: 'failed',
+            reply: 'The AI service sent an incomplete reply, so no query was run. Please ask again.',
+            aiCalls,
+          },
+        };
+      }
       if (!draft.sql && !nudged) {
         nudged = true;
         attempt--;
@@ -377,15 +410,15 @@ export async function answerFromData(input: PipelineInput): Promise<DataAnswer> 
     `<sql>\n${fence(approved.sql)}\n</sql>`,
     `<results format="json">\n${fence(snapshot.text)}\n</results>`,
   ].join('\n');
-  const answer = await input.ai.chat([{ role: 'system', content: answerSystem }, ...history(input.request)], {
+  const answer = await completeChat(input.ai, [{ role: 'system', content: answerSystem }, ...history(input.request)], {
     temperature: 0.2,
     ...(input.maxAnswerTokens ? { maxTokens: input.maxAnswerTokens } : {}),
     signal: input.signal,
   });
-  aiCalls++;
+  aiCalls += answer.calls;
 
   return {
-    reply: answer.content.trim() || 'The query ran, but I could not summarize the results.',
+    reply: answer.content || 'The query ran, but the AI did not summarize the results. The rows are shown below.',
     status: 'answered',
     interpretation: interpretation.slice(0, 300) || undefined,
     sql: approved.sql,
