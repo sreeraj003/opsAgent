@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { UUID_PATTERN } from '../dataSources/validation.js';
 import type { ChatMessage } from './client.js';
 
 /** Limits on what a browser may send as conversation history. */
@@ -28,6 +29,11 @@ export const chatRequestSchema = z
   .object({
     messages: z.array(messageSchema).min(1).max(CHAT_LIMITS.maxMessages),
     mode: z.enum(['voice', 'text']).default('text'),
+    // Optional data source (Settings > Data sources) to answer from.
+    dataSourceId: z
+      .string()
+      .regex(UUID_PATTERN, 'Unknown data source')
+      .optional(),
   })
   .strict()
   .refine((body) => body.messages.at(-1)?.role === 'user', {
@@ -56,10 +62,15 @@ const MODE_PROMPTS: Record<ChatRequest['mode'], string> = {
   text: 'The user is typing. Use short paragraphs; plain text is preferred over heavy markdown.',
 };
 
-/** Prepends the server-owned system prompt to the client's history. */
-export function buildChatMessages(request: ChatRequest): ChatMessage[] {
+/**
+ * Prepends the server-owned system prompt to the client's history. With a
+ * data source, the fetched data goes in the same system message (some
+ * models accept only one), after the rules for handling it.
+ */
+export function buildChatMessages(request: ChatRequest, dataPrompt?: string): ChatMessage[] {
+  const system = `${BASE_PROMPT} ${MODE_PROMPTS[request.mode]}`;
   return [
-    { role: 'system', content: `${BASE_PROMPT} ${MODE_PROMPTS[request.mode]}` },
+    { role: 'system', content: dataPrompt ? `${system}\n\n${dataPrompt}` : system },
     ...request.messages,
   ];
 }

@@ -3,16 +3,38 @@ const DEFAULT_TIMEOUT_MS = 10_000
 
 export class ApiError extends Error {
   readonly status?: number
+  /**
+   * The backend's own `error` text for a 4xx response, when it sent one.
+   * The backend writes these for users (validation problems and the like);
+   * 5xx bodies are never surfaced.
+   */
+  readonly serverMessage?: string
 
-  constructor(message: string, status?: number) {
+  constructor(message: string, status?: number, serverMessage?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.serverMessage = serverMessage
+  }
+}
+
+const MAX_SERVER_MESSAGE_CHARS = 300
+
+async function readServerMessage(response: Response): Promise<string | undefined> {
+  if (response.status < 400 || response.status >= 500) return undefined
+  try {
+    const body: unknown = await response.json()
+    const error = (body as { error?: unknown } | null)?.error
+    return typeof error === 'string' && error.length > 0
+      ? error.slice(0, MAX_SERVER_MESSAGE_CHARS)
+      : undefined
+  } catch {
+    return undefined
   }
 }
 
 type RequestOptions = {
-  method?: 'GET' | 'POST'
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
   body?: unknown
   signal?: AbortSignal
   /** Defaults to 10 seconds. */
@@ -50,7 +72,11 @@ export async function requestJson<T>(path: string, options: RequestOptions = {})
   }
 
   if (!response.ok) {
-    throw new ApiError(`The server responded with an error (${response.status}).`, response.status)
+    throw new ApiError(
+      `The server responded with an error (${response.status}).`,
+      response.status,
+      await readServerMessage(response),
+    )
   }
   if (response.status === 204) return undefined as T
   return (await response.json()) as T

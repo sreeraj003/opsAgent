@@ -4,6 +4,8 @@ import { buildChatMessages, chatRequestSchema } from '../ai/chat.js';
 import { AiError, type AiClient, type AiErrorKind } from '../ai/client.js';
 import { requireAuth } from '../auth/session.js';
 import type { Config } from '../config.js';
+import { DataFetchError } from '../dataSources/fetcher.js';
+import type { DataSourceLoader, LoadedData } from '../dataSources/service.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 
 /** Fixed public messages: upstream details stay in the server log. */
@@ -42,7 +44,11 @@ const VOICE_MAX_TOKENS = 300;
 /**
  * Integration endpoints (status, ping) and the assistant chat endpoint.
  */
-export function aiRouter(aiClient: AiClient | undefined, config: Config): Router {
+export function aiRouter(
+  aiClient: AiClient | undefined,
+  config: Config,
+  loadDataSource?: DataSourceLoader,
+): Router {
   const router = Router();
 
   router.use(requireAuth);
@@ -133,11 +139,45 @@ export function aiRouter(aiClient: AiClient | undefined, config: Config): Router
         return;
       }
       const started = Date.now();
+      const signal = abortOnClose(res);
+
+      // Fetch the chosen data source's rows first, so the answer is grounded
+      // in what the endpoint returns right now.
+      let data: LoadedData | undefined;
+      const { dataSourceId } = parsed.data;
+      if (dataSourceId) {
+        if (!loadDataSource) {
+          res.status(404).json({ error: 'Data source not found' });
+          return;
+        }
+        try {
+          const loaded = await loadDataSource(req.user!.id, dataSourceId.toLowerCase(), signal);
+          if (!loaded) {
+            res.status(404).json({ error: 'Data source not found' });
+            return;
+          }
+          data = loaded;
+        } catch (err) {
+          if (err instanceof DataFetchError) {
+            if (err.kind === 'aborted') return;
+            req.log.warn(
+              { dataSourceId, fetchErrorKind: err.kind, upstreamStatus: err.upstreamStatus },
+              'Data source fetch failed',
+            );
+            // The message is written for the source's owner (no body, no secrets).
+            res.status(424).json({ error: `Could not load the data source: ${err.message}` });
+            return;
+          }
+          throw err;
+        }
+      }
+
       try {
-        const result = await aiClient.chat(buildChatMessages(parsed.data), {
+        const result = await aiClient.chat(buildChatMessages(parsed.data, data?.prompt), {
           ...(parsed.data.mode === 'voice' ? { maxTokens: VOICE_MAX_TOKENS } : {}),
-          temperature: 0.5,
-          signal: abortOnClose(res),
+          // Lower temperature when answering from data: precision over flair.
+          temperature: data ? 0.2 : 0.5,
+          signal,
         });
         const reply = result.content.trim();
         if (!reply) {
@@ -150,12 +190,34 @@ export function aiRouter(aiClient: AiClient | undefined, config: Config): Router
             model: result.model,
             mode: parsed.data.mode,
             turns: parsed.data.messages.length,
+            ...(data
+              ? {
+                  dataSourceId,
+                  dataBytes: data.bytes,
+                  dataRows: data.snapshot.totalRows,
+                  dataRowsIncluded: data.snapshot.includedRows,
+                }
+              : {}),
             latencyMs: Date.now() - started,
             usage: result.usage,
           },
           'AI chat reply',
         );
-        res.json({ reply, model: result.model, finishReason: result.finishReason });
+        res.json({
+          reply,
+          model: result.model,
+          finishReason: result.finishReason,
+          ...(data
+            ? {
+                dataSource: {
+                  name: data.sourceName,
+                  totalRows: data.snapshot.totalRows ?? null,
+                  includedRows: data.snapshot.includedRows ?? null,
+                  truncated: data.snapshot.truncated,
+                },
+              }
+            : {}),
+        });
       } catch (err) {
         if (err instanceof AiError) {
           sendAiError(res, err);

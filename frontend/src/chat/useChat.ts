@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { sendChat, type ChatMode, type ChatTurn } from '../api/ai'
+import { sendChat, type ChatMode, type ChatTurn, type DataSourceUsage } from '../api/ai'
 import { ApiError } from '../api/client'
 
-export type ChatMessage = ChatTurn & { id: number }
+export type ChatMessage = ChatTurn & { id: number; dataSource?: DataSourceUsage }
 
 /**
  * Holds the conversation in memory (nothing is stored on the server) and
@@ -23,14 +23,26 @@ export function useChat() {
   }, [])
 
   const request = useCallback(
-    async (history: ChatMessage[], mode: ChatMode): Promise<string | null> => {
+    async (
+      history: ChatMessage[],
+      mode: ChatMode,
+      dataSourceId?: string,
+    ): Promise<string | null> => {
       const controller = new AbortController()
       controllerRef.current = controller
       setPending(true)
       setError(null)
       try {
-        const { reply } = await sendChat(history, mode, controller.signal)
-        update([...history, { id: nextId.current++, role: 'assistant', content: reply }])
+        const { reply, dataSource } = await sendChat(history, mode, controller.signal, dataSourceId)
+        update([
+          ...history,
+          {
+            id: nextId.current++,
+            role: 'assistant',
+            content: reply,
+            ...(dataSource ? { dataSource } : {}),
+          },
+        ])
         return reply
       } catch (err) {
         if (controller.signal.aborted) return null
@@ -48,7 +60,7 @@ export function useChat() {
 
   /** Adds the user's message and resolves with the reply, or null on failure. */
   const send = useCallback(
-    (text: string, mode: ChatMode): Promise<string | null> => {
+    (text: string, mode: ChatMode, dataSourceId?: string): Promise<string | null> => {
       const content = text.trim()
       if (!content || controllerRef.current) return Promise.resolve(null)
       const history = [
@@ -56,17 +68,17 @@ export function useChat() {
         { id: nextId.current++, role: 'user' as const, content },
       ]
       update(history)
-      return request(history, mode)
+      return request(history, mode, dataSourceId)
     },
     [request, update],
   )
 
   /** Re-sends the conversation after a failure; the last turn is the user's. */
   const retry = useCallback(
-    (mode: ChatMode): Promise<string | null> => {
+    (mode: ChatMode, dataSourceId?: string): Promise<string | null> => {
       const history = messagesRef.current
       if (controllerRef.current || history.at(-1)?.role !== 'user') return Promise.resolve(null)
-      return request(history, mode)
+      return request(history, mode, dataSourceId)
     },
     [request],
   )

@@ -3,7 +3,11 @@ import type { User } from './api/auth'
 import { ApiError } from './api/client'
 import BrandMark from './BrandMark'
 import ChatPanel from './chat/ChatPanel'
+import SettingsPage from './settings/SettingsPage'
+import { useDataSources } from './settings/useDataSources'
 import { useHealth } from './useHealth'
+
+type View = 'assistant' | 'settings'
 
 type Props = {
   user: User
@@ -14,6 +18,8 @@ function Dashboard({ user, onSignOut }: Props) {
   const { state, retry } = useHealth()
   const [signingOut, setSigningOut] = useState(false)
   const [signOutError, setSignOutError] = useState<string | null>(null)
+  const [view, setView] = useState<View>('assistant')
+  const dataSources = useDataSources()
 
   async function handleSignOut() {
     setSigningOut(true)
@@ -33,6 +39,24 @@ function Dashboard({ user, onSignOut }: Props) {
           <BrandMark />
           OpsAgent
         </span>
+        <nav className="topbar-nav" aria-label="Main">
+          <button
+            type="button"
+            className="nav-tab"
+            aria-current={view === 'assistant' ? 'page' : undefined}
+            onClick={() => setView('assistant')}
+          >
+            Assistant
+          </button>
+          <button
+            type="button"
+            className="nav-tab"
+            aria-current={view === 'settings' ? 'page' : undefined}
+            onClick={() => setView('settings')}
+          >
+            Settings
+          </button>
+        </nav>
         <div className="topbar-status" role="status" aria-live="polite">
           <span className="visually-hidden">Backend status: </span>
           {state.kind === 'loading' && <span className="badge">Checking…</span>}
@@ -68,7 +92,18 @@ function Dashboard({ user, onSignOut }: Props) {
             {signOutError}
           </p>
         )}
-        <ChatPanel />
+        {/* The chat stays mounted while Settings is open, so the conversation survives. */}
+        <div className="view" hidden={view !== 'assistant'}>
+          <ChatPanel
+            dataSources={dataSources.state.kind === 'ready' ? dataSources.state.data.dataSources : []}
+            onManageDataSources={() => setView('settings')}
+          />
+        </div>
+        {view === 'settings' && (
+          <div className="view">
+            <SettingsPage state={dataSources.state} reload={dataSources.reload} />
+          </div>
+        )}
       </main>
     </div>
   )
