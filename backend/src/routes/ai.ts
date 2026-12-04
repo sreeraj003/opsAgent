@@ -1,5 +1,6 @@
 import { Router, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
+import { buildChatMessages, chatRequestSchema } from '../ai/chat.js';
 import { AiError, type AiClient, type AiErrorKind } from '../ai/client.js';
 import { requireAuth } from '../auth/session.js';
 import type { Config } from '../config.js';
@@ -35,9 +36,11 @@ function abortOnClose(res: Response): AbortSignal {
   return controller.signal;
 }
 
+// Spoken replies should be short; this caps cost and read-aloud time.
+const VOICE_MAX_TOKENS = 300;
+
 /**
- * Integration endpoints only: they show whether the AI provider is wired up.
- * Product features add their own routes and reuse the AiClient.
+ * Integration endpoints (status, ping) and the assistant chat endpoint.
  */
 export function aiRouter(aiClient: AiClient | undefined, config: Config): Router {
   const router = Router();
@@ -90,6 +93,69 @@ export function aiRouter(aiClient: AiClient | undefined, config: Config): Router
           reply: result.content.trim().slice(0, 50),
           latencyMs,
         });
+      } catch (err) {
+        if (err instanceof AiError) {
+          sendAiError(res, err);
+          return;
+        }
+        throw err;
+      }
+    }),
+  );
+
+  // Per signed-in user rather than per IP, so people behind one NAT do not
+  // share a budget and one user cannot spread calls across addresses.
+  // requireAuth runs first, so req.user is always set here.
+  const chatLimiter = rateLimit({
+    windowMs: config.ai.chatRateLimit.windowMs,
+    limit: config.ai.chatRateLimit.max,
+    keyGenerator: (req) => `user:${req.user!.id}`,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: 'You are sending messages too quickly. Wait a moment and try again.' },
+  });
+
+  /**
+   * One assistant turn. The browser keeps the conversation and sends the
+   * recent history each time; nothing is stored on the server.
+   */
+  router.post(
+    '/chat',
+    chatLimiter,
+    asyncHandler(async (req, res) => {
+      const parsed = chatRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request' });
+        return;
+      }
+      if (!aiClient) {
+        sendAiError(res, new AiError('not_configured', 'NVIDIA_API_KEY is not set'));
+        return;
+      }
+      const started = Date.now();
+      try {
+        const result = await aiClient.chat(buildChatMessages(parsed.data), {
+          ...(parsed.data.mode === 'voice' ? { maxTokens: VOICE_MAX_TOKENS } : {}),
+          temperature: 0.5,
+          signal: abortOnClose(res),
+        });
+        const reply = result.content.trim();
+        if (!reply) {
+          sendAiError(res, new AiError('bad_response', 'AI returned an empty reply'));
+          return;
+        }
+        // Message content is never logged: only sizes and timings.
+        req.log.info(
+          {
+            model: result.model,
+            mode: parsed.data.mode,
+            turns: parsed.data.messages.length,
+            latencyMs: Date.now() - started,
+            usage: result.usage,
+          },
+          'AI chat reply',
+        );
+        res.json({ reply, model: result.model, finishReason: result.finishReason });
       } catch (err) {
         if (err instanceof AiError) {
           sendAiError(res, err);

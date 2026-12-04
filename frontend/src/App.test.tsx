@@ -10,6 +10,8 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 const USER = { id: 'u1', email: 'admin@example.com' }
+const AI_STATUS = () =>
+  jsonResponse({ configured: true, provider: 'nvidia', model: 'nvidia/nemotron-3.5-lightning-30b-a3b' })
 
 type Route = (init?: RequestInit) => Response | Promise<Response>
 
@@ -47,12 +49,14 @@ describe('App', () => {
       '/api/auth/me': () => jsonResponse({ error: 'Not signed in' }, 401),
       '/api/auth/login': () => jsonResponse({ user: USER }),
       '/api/health': () => jsonResponse({ status: 'ok', uptimeSeconds: 42 }),
+      '/api/ai/status': AI_STATUS,
     })
     render(<App />)
     await signIn()
 
     expect(await screen.findByText('Online')).toBeInTheDocument()
     expect(screen.getByText(USER.email)).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Assistant' })).toBeInTheDocument()
     const loginCall = fetchMock.mock.calls.find(([url]) => url === '/api/auth/login')!
     expect(loginCall[1]).toMatchObject({ method: 'POST', credentials: 'include' })
     expect(JSON.parse(String(loginCall[1]!.body))).toEqual({
@@ -88,6 +92,7 @@ describe('App', () => {
     mockApi({
       '/api/auth/me': () => jsonResponse({ user: USER }),
       '/api/health': () => jsonResponse({ status: 'ok', uptimeSeconds: 1 }),
+      '/api/ai/status': AI_STATUS,
       '/api/auth/logout': () => jsonResponse(null, 204),
     })
     render(<App />)
@@ -104,6 +109,7 @@ describe('App', () => {
     mockApi({
       '/api/auth/me': () => jsonResponse({ user: USER }),
       '/api/health': () => jsonResponse({ status: 'ok', uptimeSeconds: 1 }),
+      '/api/ai/status': AI_STATUS,
       '/api/auth/logout': () => Promise.reject(new TypeError('Failed to fetch')),
     })
     render(<App />)
@@ -133,6 +139,7 @@ describe('App', () => {
   it('shows the backend as offline and retries on the dashboard', async () => {
     mockApi({
       '/api/auth/me': () => jsonResponse({ user: USER }),
+      '/api/ai/status': AI_STATUS,
       '/api/health': [
         () => jsonResponse({ error: 'x' }, 500),
         () => jsonResponse({ status: 'ok', uptimeSeconds: 1 }),
