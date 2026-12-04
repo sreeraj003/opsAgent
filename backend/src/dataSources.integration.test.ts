@@ -232,6 +232,11 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
       query: { status: 'answered', tables: ['public.orders'], cached: false, result: { columns: ['paid'], rows: [{ paid: 2 }] } },
     });
     expect(res.body.query.sql).toMatch(/LIMIT 50$/);
+    // The AI's reading of the question is returned and given to the answer step.
+    expect(res.body.query.interpretation).toBe('Counts paid orders');
+    expect(aiCalls[1]![0]!.content).toContain('<interpretation>\nCounts paid orders\n</interpretation>');
+    // Vague questions are interpreted, not refused.
+    expect(aiCalls[0]![0]!.content).toContain('Do not refuse them: pick the most likely business meaning');
     expect(seen).toHaveLength(1);
     expect(seen[0]).toMatchObject({ auth: TOKEN, apiKey: API_KEY });
     expect(seen[0]!.sql).toBe(res.body.query.sql);

@@ -184,6 +184,7 @@ describe('ChatPanel', () => {
             query: {
               status: 'answered',
               sql: "SELECT count(*) AS paid FROM orders WHERE status = 'paid' LIMIT 200",
+              interpretation: 'Orders with status paid, counted',
               tables: ['orders'],
               result: { columns: ['paid'], rows: [{ paid: 2 }], totalRows: 1, returnedRows: 1, truncated: false },
               cached: false,
@@ -207,6 +208,7 @@ describe('ChatPanel', () => {
 
     expect(await screen.findByText('2 orders are paid.')).toBeInTheDocument()
     expect(screen.getByText('From Orders: 1 row')).toBeInTheDocument()
+    expect(screen.getByText('Read as: Orders with status paid, counted')).toBeInTheDocument()
     fireEvent.click(screen.getByText('Show query and data'))
     expect(screen.getByText(/SELECT count\(\*\) AS paid FROM orders/)).toBeInTheDocument()
     expect(screen.getByRole('columnheader', { name: 'paid' })).toBeInTheDocument()

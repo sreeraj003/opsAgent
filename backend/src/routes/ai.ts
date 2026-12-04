@@ -177,6 +177,7 @@ export function aiRouter(
             query: {
               status: answer.status,
               sql: answer.sql,
+              interpretation: answer.interpretation ?? null,
               tables: answer.tablesUsed,
               result: answer.result,
               cached: answer.exec?.cache === 'hit',
