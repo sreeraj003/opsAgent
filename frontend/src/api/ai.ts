@@ -18,6 +18,8 @@ export type DataQuery = {
   /** answered: rows came back; no_query: no SQL was needed; rejected: the safety check refused the SQL; failed: the endpoint call failed. */
   status: 'answered' | 'no_query' | 'rejected' | 'failed'
   sql: string | null
+  /** How the assistant read the question, e.g. "Sales reps ranked by revenue". */
+  interpretation?: string | null
   tables: string[]
   result: {
     columns: string[]

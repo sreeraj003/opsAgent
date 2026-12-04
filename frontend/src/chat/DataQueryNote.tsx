@@ -27,6 +27,7 @@ function DataQueryNote({ usage }: { usage: DataSourceUsage }) {
   return (
     <div className={`chat-source-note${query.status === 'answered' ? '' : ' chat-source-note-warn'}`}>
       <p>{summary}</p>
+      {query.interpretation && <p>Read as: {query.interpretation}</p>}
       {(query.sql || result) && (
         <details>
           <summary>{result ? 'Show query and data' : 'Show query'}</summary>
