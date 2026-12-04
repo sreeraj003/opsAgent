@@ -143,6 +143,35 @@ How it works and why:
   `CORS_ORIGINS`.
 - **Brute force**: failed logins are limited per IP (`LOGIN_RATE_LIMIT_*`).
 
+## AI (NVIDIA NIM)
+
+The backend talks to [NVIDIA NIM](https://build.nvidia.com) through its
+OpenAI-compatible API (`POST {NVIDIA_BASE_URL}/chat/completions`, Bearer
+auth). It uses Node's built-in `fetch`, so there is no SDK dependency.
+
+1. Get a key at build.nvidia.com (it starts with `nvapi-`).
+2. Put it in `backend/.env` (local dev) or the root `.env` (Docker) as
+   `NVIDIA_API_KEY`, then restart the backend.
+3. Sign in and call `POST /api/ai/ping`; it sends a one-word prompt and
+   returns the model, reply and latency.
+
+| Endpoint             | Purpose                                                    |
+| -------------------- | ---------------------------------------------------------- |
+| `GET /api/ai/status` | `{ configured, provider, model }`, no upstream call        |
+| `POST /api/ai/ping`  | Tiny live round trip to prove key, model and network work  |
+
+Both need a signed-in session. `ping` has its own tighter rate limit
+(`AI_RATE_LIMIT_*`).
+
+For new features, depend on the `AiClient` type in `src/ai/client.ts` and use
+the instance `createApp` receives (`createAiClient` in `src/ai/nvidia.ts`
+builds it from config; tests pass a fake). `chat(messages, options)` returns
+`{ content, model, finishReason, usage }` or throws an `AiError` whose `kind`
+(`auth`, `rate_limited`, `timeout`, `unavailable`, ...) routes map to fixed
+public messages with `sendAiError`, so upstream details and the key never
+reach clients or logs. One deadline covers all retries, and a request is
+cancelled upstream when the browser disconnects.
+
 ## Configuration
 
 All configuration comes from environment variables; see each app's
@@ -168,7 +197,17 @@ All configuration comes from environment variables; see each app's
 | `LOGIN_RATE_LIMIT_WINDOW_MS` | `900000`          | Failed-login window                                    |
 | `LOGIN_RATE_LIMIT_MAX` | `10`                    | Failed logins per IP per window                        |
 
-Invalid values stop the server at startup with a message naming the variable.
+| `NVIDIA_API_KEY`       | *(none)*                | NVIDIA NIM key. Unset means AI is off.                 |
+| `NVIDIA_BASE_URL`      | `https://integrate.api.nvidia.com/v1` | `https://` only (`http://localhost` allowed) |
+| `NVIDIA_MODEL`         | `meta/llama-3.3-70b-instruct` | Default chat model id                            |
+| `NVIDIA_TIMEOUT_MS`    | `20000`                 | Deadline per AI call, retries included (max 25000)     |
+| `NVIDIA_MAX_RETRIES`   | `1`                     | Retries on 429, 5xx and network errors (max 3)         |
+| `NVIDIA_MAX_TOKENS`    | `1024`                  | Cap on generated tokens per call                       |
+| `AI_RATE_LIMIT_WINDOW_MS` | `60000`              | Window for the AI call limit                           |
+| `AI_RATE_LIMIT_MAX`    | `10`                    | AI calls per IP per window                             |
+
+Invalid values stop the server at startup with a message naming the variable
+(never its value).
 
 ### Frontend
 
@@ -186,10 +225,11 @@ backend/src
 ├── config.ts           # Env parsing and validation (zod)
 ├── logger.ts           # pino logger with credential redaction
 ├── db/pool.ts          # PostgreSQL connection pool
+├── ai/                 # AI client contract and NVIDIA NIM implementation
 ├── auth/               # Password hashing, session tokens, queries, middleware
 ├── cli/create-user.ts  # Create a user or reset a password
 ├── middleware/         # Errors, origin (CSRF) check, async wrapper
-└── routes/             # /api/health, /api/auth
+└── routes/             # /api/health, /api/auth, /api/ai
 backend/migrations/     # Versioned SQL migrations
 ```
 
