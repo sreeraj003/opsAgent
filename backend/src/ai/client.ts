@@ -7,13 +7,26 @@ export type ChatRole = 'system' | 'user' | 'assistant';
 
 export type ChatMessage = { role: ChatRole; content: string };
 
+/** What a call is for; picks the configured model and token budget. */
+export type ChatPurpose = 'chat' | 'sql' | 'answer';
+
+/** A JSON Schema the reply must follow (structured output). */
+export type JsonSchema = { name: string; schema: Record<string, unknown> };
+
 export type ChatOptions = {
   /** Overrides the configured default model for this call. */
   model?: string;
-  /** Capped at the configured NVIDIA_MAX_TOKENS. */
+  purpose?: ChatPurpose;
+  /** Upper bound on generated tokens (default: the provider setting). */
   maxTokens?: number;
   temperature?: number;
   topP?: number;
+  /** Ask for JSON matching this schema, where the provider supports it. */
+  jsonSchema?: JsonSchema;
+  /** Provider reasoning control (e.g. "low"); only sent when set. */
+  reasoningEffort?: string;
+  /** Prefer the fallback provider, e.g. after an empty or cut-off reply. */
+  preferFallback?: boolean;
   /** Lets the caller cancel, e.g. when the HTTP client disconnects. */
   signal?: AbortSignal;
 };
@@ -21,6 +34,8 @@ export type ChatOptions = {
 export type ChatResult = {
   content: string;
   model: string;
+  /** Which provider answered ("xai", "nvidia", ...). */
+  provider?: string;
   finishReason: string | null;
   usage: { promptTokens: number; completionTokens: number; totalTokens: number } | null;
 };
@@ -29,6 +44,8 @@ export interface AiClient {
   readonly provider: string;
   readonly defaultModel: string;
   chat(messages: readonly ChatMessage[], options?: ChatOptions): Promise<ChatResult>;
+  /** Provider and model names for display; never secrets. */
+  describe?(): { provider: string; model: string; fallback: { provider: string; model: string } | null };
 }
 
 export type AiErrorKind =
