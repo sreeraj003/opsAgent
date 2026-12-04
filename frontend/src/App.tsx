@@ -1,35 +1,35 @@
-import { useHealth } from './useHealth'
+import Dashboard from './Dashboard'
+import LoginPage from './LoginPage'
+import { useAuth } from './auth/useAuth'
 
 function App() {
-  const { state, retry } = useHealth()
+  const { state, retry, signedIn, signOut } = useAuth()
 
-  return (
-    <main className="container">
-      <h1>OpsAgent</h1>
-      <section aria-labelledby="backend-status-heading" className="card">
-        <h2 id="backend-status-heading">Backend status</h2>
-        <div role="status" aria-live="polite">
-          {state.kind === 'loading' && <p>Checking the backend…</p>}
-          {state.kind === 'success' && (
-            <p>
-              <span className="badge badge-ok">Online</span> Up for {state.data.uptimeSeconds}{' '}
-              seconds.
-            </p>
-          )}
-          {state.kind === 'error' && (
-            <p>
-              <span className="badge badge-error">Offline</span> {state.message}
-            </p>
-          )}
-        </div>
-        {state.kind === 'error' && (
-          <button type="button" onClick={retry}>
-            Try again
-          </button>
-        )}
-      </section>
-    </main>
-  )
+  if (state.kind === 'loading') {
+    return (
+      <main className="container">
+        <p role="status">Loading…</p>
+      </main>
+    )
+  }
+
+  if (state.kind === 'error') {
+    return (
+      <main className="container">
+        <h1>OpsAgent</h1>
+        <p role="alert">{state.message}</p>
+        <button type="button" onClick={retry}>
+          Try again
+        </button>
+      </main>
+    )
+  }
+
+  if (state.kind === 'signedOut') {
+    return <LoginPage onSignedIn={signedIn} notice={state.notice} />
+  }
+
+  return <Dashboard user={state.user} onSignOut={signOut} />
 }
 
 export default App

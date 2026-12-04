@@ -6,28 +6,50 @@ Starter monorepo with two independent apps:
 | ----------- | --------------------------------------------------- | ----------------------- |
 | `backend/`  | Node.js 22, TypeScript, Express 5                   | http://localhost:4000   |
 | `frontend/` | React 19, TypeScript, Vite 8                        | http://localhost:5173   |
+| database    | PostgreSQL 18 (Docker)                              | localhost:5432          |
 
-The frontend calls `GET /api/health` on the backend and shows whether it is online.
+Users sign in with email and password. After sign-in the frontend shows a
+dashboard with the backend status. There is no self-service sign-up: users
+are created from the command line (see [Users](#users)).
 
 ## Prerequisites
 
-- Node.js 22.12 or newer (see `.nvmrc`)
-- npm 10+
+- Docker with Docker Compose v2
+- Node.js 22.12 or newer (see `.nvmrc`) and npm 10+, for local development
 
-## Getting started
+## Run everything in Docker
 
 ```bash
+cp .env.example .env        # set POSTGRES_PASSWORD to a long random value
+docker compose up -d --build
+docker compose exec backend node dist/cli/create-user.js --email you@example.com
+# open http://localhost:8080
+```
+
+This starts PostgreSQL, runs pending migrations once (`migrate` service),
+then starts the API and an nginx container that serves the web app and
+proxies `/api` to the API. Ports are bound to `127.0.0.1` only. Data lives in
+the `pgdata` volume; `docker compose down -v` deletes it.
+
+## Local development (hot reload)
+
+```bash
+cp .env.example .env        # set POSTGRES_PASSWORD
+docker compose up -d db     # only the database
+
 # Backend
 cd backend
-cp .env.example .env
+cp .env.example .env        # put the same password in DATABASE_URL
 npm install
-npm run dev          # http://localhost:4000/api/health
+npm run db:migrate
+npm run user:create -- --email you@example.com
+npm run dev                 # http://localhost:4000/api/health
 
 # Frontend (second terminal)
 cd frontend
 cp .env.example .env.local
 npm install
-npm run dev          # http://localhost:5173
+npm run dev                 # http://localhost:5173
 ```
 
 In development the Vite dev server proxies `/api/*` to the backend
@@ -46,10 +68,80 @@ Both apps have the same scripts:
 | `npm run typecheck` | Type-check only                      |
 | `npm test`          | Run tests once with Vitest           |
 
-The backend also has `npm start` to run the built server from `dist/`.
+The backend also has:
+
+| Script                               | What it does                                   |
+| ------------------------------------ | ---------------------------------------------- |
+| `npm start`                          | Run the built server from `dist/`              |
+| `npm run db:migrate`                 | Apply pending migrations                       |
+| `npm run db:rollback`                | Undo the most recent migration                 |
+| `npm run db:migration:new -- <name>` | Create a new SQL migration file                |
+| `npm run user:create -- --email <e>` | Create a user (prompts for the password)       |
+
+The backend's auth tests run against a real database when `TEST_DATABASE_URL`
+is set and are skipped otherwise. Point it at a throwaway database, because
+the tests truncate its tables:
+
+```bash
+docker compose exec db createdb -U opsagent opsagent_test
+TEST_DATABASE_URL=postgres://opsagent:<password>@localhost:5432/opsagent_test npm test
+```
 
 CI (`.github/workflows/ci.yml`) runs `npm ci`, `npm audit`, lint, type-check,
-tests and build for both apps on every pull request.
+tests (with a PostgreSQL service, so the auth tests always run) and build for
+both apps, and builds the Docker images, on every pull request.
+
+## Database migrations
+
+Migrations use [node-pg-migrate](https://github.com/salsita/node-pg-migrate),
+the Node counterpart of Alembic: versioned files in `backend/migrations/`,
+applied in order, recorded in the `pgmigrations` table, each with an up and a
+down section. They are plain SQL, so reviews show exactly what runs. A
+migration run holds an advisory lock and uses one transaction, so two runs
+cannot interleave and a failed run changes nothing.
+
+Never edit a migration that has been applied anywhere shared; add a new one.
+
+## Users
+
+```bash
+# Docker
+docker compose exec backend node dist/cli/create-user.js --email you@example.com
+# Local
+npm run user:create -- --email you@example.com
+```
+
+The password is read from a hidden prompt (or the first line of stdin when
+piped), never from an argument, so it stays out of shell history. Passwords
+need at least 12 characters. Add `--reset-password` to change an existing
+user's password; that also signs out all their sessions.
+
+## Authentication
+
+| Endpoint                | Purpose                                        |
+| ----------------------- | ---------------------------------------------- |
+| `POST /api/auth/login`  | `{ email, password }` → sets the session cookie |
+| `POST /api/auth/logout` | Ends the session and clears the cookie         |
+| `GET /api/auth/me`      | Returns the signed-in user, or 401             |
+
+To protect a new route, add `requireAuth` from `src/auth/session.ts`; it
+reads `req.user`, which the session middleware sets.
+
+How it works and why:
+
+- **Passwords** are hashed with Argon2id. Unknown emails still run a hash
+  check and get the same error as a wrong password, so neither the message nor
+  the timing reveals which accounts exist.
+- **Sessions** are server-side rows in PostgreSQL. The browser gets a random
+  256-bit token in an `HttpOnly`, `SameSite=Strict` cookie (`Secure` and the
+  `__Host-` prefix in production); the database stores only its SHA-256 hash.
+  Sessions end after `SESSION_TTL_HOURS` or `SESSION_IDLE_MINUTES` of
+  inactivity, are deleted on logout, and a fresh token is issued on every
+  login. Expired rows are purged hourly.
+- **CSRF**: besides `SameSite=Strict`, every state-changing `/api` request
+  with an `Origin` header must come from the API's own origin or one in
+  `CORS_ORIGINS`.
+- **Brute force**: failed logins are limited per IP (`LOGIN_RATE_LIMIT_*`).
 
 ## Configuration
 
@@ -68,6 +160,13 @@ All configuration comes from environment variables; see each app's
 | `BODY_LIMIT`           | `100kb`                 | Max JSON body size                                     |
 | `TRUST_PROXY`          | `0`                     | Number of reverse proxies in front of the app          |
 | `LOG_LEVEL`            | `info`                  | pino log level                                         |
+| `DATABASE_URL`         | *(required)*            | `postgres://user:pass@host:5432/db`                    |
+| `DB_POOL_MAX`          | `10`                    | Max database connections per process                   |
+| `SESSION_TTL_HOURS`    | `12`                    | Absolute session lifetime                              |
+| `SESSION_IDLE_MINUTES` | `60`                    | Session ends after this long without requests          |
+| `COOKIE_SECURE`        | `true` in production    | Set `false` only for local plain-http setups           |
+| `LOGIN_RATE_LIMIT_WINDOW_MS` | `900000`          | Failed-login window                                    |
+| `LOGIN_RATE_LIMIT_MAX` | `10`                    | Failed logins per IP per window                        |
 
 Invalid values stop the server at startup with a message naming the variable.
 
@@ -86,8 +185,12 @@ backend/src
 ├── server.ts           # Starts the HTTP server, timeouts, graceful shutdown
 ├── config.ts           # Env parsing and validation (zod)
 ├── logger.ts           # pino logger with credential redaction
-├── middleware/errors.ts
-└── routes/health.ts    # GET /api/health
+├── db/pool.ts          # PostgreSQL connection pool
+├── auth/               # Password hashing, session tokens, queries, middleware
+├── cli/create-user.ts  # Create a user or reset a password
+├── middleware/         # Errors, origin (CSRF) check, async wrapper
+└── routes/             # /api/health, /api/auth
+backend/migrations/     # Versioned SQL migrations
 ```
 
 ### Security defaults
@@ -104,19 +207,25 @@ backend/src
 
 ## Deploying
 
-This scaffold has no deployment setup yet. When adding one:
+`docker-compose.yml` is a local stack. For a real deployment:
 
-- Serve both apps over HTTPS behind a reverse proxy, and set `TRUST_PROXY`
-  to the number of proxies so rate limiting sees real client IPs.
-- Serve the frontend `dist/` with security headers (CSP,
-  `X-Content-Type-Options`, `Referrer-Policy`, `frame-ancestors`), set by the
-  host or proxy.
-- Run the backend with `NODE_ENV=production npm start` and production-only
-  secrets from your platform's secret manager.
+- Serve over HTTPS and set `COOKIE_SECURE=true` (the default when
+  `NODE_ENV=production` outside this compose file). Set `TRUST_PROXY` to the
+  number of proxies in front of the API so rate limiting sees real client IPs.
+- The frontend image's nginx already sends CSP, `X-Content-Type-Options`,
+  `Referrer-Policy`, `X-Frame-Options` and HSTS.
+- Use a managed or backed-up PostgreSQL with production-only credentials from
+  a secret manager, add `?sslmode=require` to `DATABASE_URL` for remote
+  databases, and run the `migrate` step before starting new API versions.
+- Rollback: deploy the previous image; if a release added a migration, run
+  `db:rollback` only if its down section is safe for the data written since.
 
 ## Known limitations
 
-- No authentication, database or deployment config yet; add these as features
-  need them.
-- The rate limiter keeps counts in memory, so limits are per process. Use a
-  shared store (e.g. Redis) when running more than one instance.
+- No sign-up, password reset by email, or multi-factor authentication yet.
+  Users are managed with the CLI.
+- No roles or permissions: every signed-in user can use every protected route.
+- Rate-limit counters are in memory, so limits are per process. Use a shared
+  store (e.g. Redis) when running more than one API instance.
+- Login rate limiting is per IP; a distributed attack from many IPs is only
+  slowed by the Argon2 cost.
