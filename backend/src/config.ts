@@ -110,6 +110,9 @@ const envSchema = z.object({
   NVIDIA_MAX_TOKENS: z.coerce.number().int().min(1).max(32_768).default(1024),
   AI_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   AI_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(10),
+  // Chat turns per signed-in user per window (POST /api/ai/chat).
+  AI_CHAT_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
+  AI_CHAT_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
 });
 
 export type Config = {
@@ -141,6 +144,7 @@ export type AiConfig = {
   maxRetries: number;
   maxTokens: number;
   rateLimit: { windowMs: number; max: number };
+  chatRateLimit: { windowMs: number; max: number };
 };
 
 /**
@@ -184,6 +188,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       maxRetries: e.NVIDIA_MAX_RETRIES,
       maxTokens: e.NVIDIA_MAX_TOKENS,
       rateLimit: { windowMs: e.AI_RATE_LIMIT_WINDOW_MS, max: e.AI_RATE_LIMIT_MAX },
+      chatRateLimit: { windowMs: e.AI_CHAT_RATE_LIMIT_WINDOW_MS, max: e.AI_CHAT_RATE_LIMIT_MAX },
     },
   };
 }

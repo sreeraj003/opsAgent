@@ -8,8 +8,9 @@ Starter monorepo with two independent apps:
 | `frontend/` | React 19, TypeScript, Vite 8                        | http://localhost:5173   |
 | database    | PostgreSQL 18 (Docker)                              | localhost:5432          |
 
-Users sign in with email and password. After sign-in the frontend shows a
-dashboard with the backend status. There is no self-service sign-up: users
+Users sign in with email and password. After sign-in the frontend shows an
+AI assistant chat that starts in voice mode and can be switched to text mode,
+with the backend status in the top bar. There is no self-service sign-up: users
 are created from the command line (see [Users](#users)).
 
 ## Prerequisites
@@ -159,9 +160,38 @@ auth). It uses Node's built-in `fetch`, so there is no SDK dependency.
 | -------------------- | ---------------------------------------------------------- |
 | `GET /api/ai/status` | `{ configured, provider, model }`, no upstream call        |
 | `POST /api/ai/ping`  | Tiny live round trip to prove key, model and network work  |
+| `POST /api/ai/chat`  | One assistant turn: `{ messages, mode }` → `{ reply, model, finishReason }` |
 
-Both need a signed-in session. `ping` has its own tighter rate limit
-(`AI_RATE_LIMIT_*`).
+All need a signed-in session. `ping` has its own tighter per-IP rate limit
+(`AI_RATE_LIMIT_*`); `chat` is limited per signed-in user
+(`AI_CHAT_RATE_LIMIT_*`).
+
+### Chat
+
+`POST /api/ai/chat` takes the recent conversation, because nothing is stored
+on the server:
+
+```json
+{ "mode": "voice", "messages": [{ "role": "user", "content": "Hello" }] }
+```
+
+- `messages`: 1 to 20 turns, `role` is `user` or `assistant`, the last turn
+  must be the user's, each turn 1 to 4,000 characters (control characters
+  rejected) and at most 16,000 in total. Clients cannot send `system`
+  messages or pick the model; the server adds its own system prompt.
+- `mode`: `voice` asks the model for short, plain spoken sentences and caps
+  the reply at 300 tokens; `text` (the default) allows longer answers.
+- Message content is never logged, only sizes, timings and token usage.
+
+The web app starts in **voice mode**: tap the orb, speak, and the reply is
+shown and read aloud. The **Text** toggle switches to a normal message box
+(Enter sends, Shift+Enter adds a line). Voice uses the browser's Web Speech
+API: speech recognition for input and speech synthesis for replies, so no
+audio reaches this backend. Chrome, Edge and Safari support it (Chrome sends
+the audio to Google's speech service to transcribe it); in browsers without
+it, such as Firefox, the app starts in text mode and explains why. Microphone
+access needs `http://localhost` or HTTPS. When `NVIDIA_API_KEY` is unset the
+chat shows an "AI is not configured" notice and stays off.
 
 For new features, depend on the `AiClient` type in `src/ai/client.ts` and use
 the instance `createApp` receives (`createAiClient` in `src/ai/nvidia.ts`
@@ -205,6 +235,8 @@ All configuration comes from environment variables; see each app's
 | `NVIDIA_MAX_TOKENS`    | `1024`                  | Cap on generated tokens per call                       |
 | `AI_RATE_LIMIT_WINDOW_MS` | `60000`              | Window for the AI call limit                           |
 | `AI_RATE_LIMIT_MAX`    | `10`                    | AI calls per IP per window                             |
+| `AI_CHAT_RATE_LIMIT_WINDOW_MS` | `60000`         | Window for the chat limit                              |
+| `AI_CHAT_RATE_LIMIT_MAX` | `20`                  | Chat turns per signed-in user per window               |
 
 Invalid values stop the server at startup with a message naming the variable
 (never its value).
@@ -267,5 +299,9 @@ backend/migrations/     # Versioned SQL migrations
 - No roles or permissions: every signed-in user can use every protected route.
 - Rate-limit counters are in memory, so limits are per process. Use a shared
   store (e.g. Redis) when running more than one API instance.
+- Chat history lives only in the browser tab and is lost on reload. Replies
+  arrive whole rather than streamed.
+- Voice depends on the browser's Web Speech API; quality and language
+  support vary by browser, and it is unavailable in Firefox.
 - Login rate limiting is per IP; a distributed attack from many IPs is only
   slowed by the Argon2 cost.

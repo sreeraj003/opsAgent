@@ -14,6 +14,7 @@ const baseConfig: AiConfig & { apiKey: string } = {
   maxRetries: 1,
   maxTokens: 256,
   rateLimit: { windowMs: 60_000, max: 10 },
+  chatRateLimit: { windowMs: 60_000, max: 20 },
 };
 
 const okBody = {
