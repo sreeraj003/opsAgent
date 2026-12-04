@@ -182,7 +182,10 @@ function sqlPrompt(input: PipelineInput, tables: StoredTable[]): string {
     '- Short or vague questions are normal. Do not refuse them: pick the most likely business meaning and answer it.',
     '  For example "sales" means revenue (the order or line amount) from orders that are not cancelled; "who" means',
     '  the person or party responsible, such as a sales rep when the schema has one, otherwise the customer;',
-    '  "more", "best" or "top" means rank by that measure, highest first; no period given means all available data.',
+    '  "more", "most", "best", "top" or "highest" means rank by that measure, highest first;',
+    '  "less", "fewer", "least", "worst", "bottom" or "lowest" means rank by that measure, lowest first',
+    '  (include those with no sales as zero when a LEFT JOIN makes that possible); no period given means all available data.',
+    '- A follow-up like "and the lowest?" or "who got less" reuses the subject of the previous question.',
     '- In "explanation", state the interpretation you chose in plain words, e.g. "Sales reps ranked by revenue from non-cancelled orders".',
     'Reply with JSON only, no prose: {"sql": "<the query>", "explanation": "<one short sentence>"}.',
     'Reply {"sql": null, "explanation": "<why, and what data would be needed>"} only when no listed table holds the data needed.',
@@ -240,6 +243,9 @@ export async function answerFromData(input: PipelineInput): Promise<DataAnswer> 
 
   // Writes SQL and runs it through the guard; one repair attempt when the
   // guard refuses it. Returns the approved query or a finished answer.
+  // Models sometimes decline a short question the schema can answer; they
+  // get one nudge to commit to an interpretation before we give up.
+  let nudged = false;
   const writeQuery = async (
     attempts: number,
   ): Promise<{ approved: { sql: string; tables: string[] }; explanation: string } | { done: DataAnswer }> => {
@@ -247,6 +253,20 @@ export async function answerFromData(input: PipelineInput): Promise<DataAnswer> 
       const reply = await input.ai.chat(messages, { temperature: 0, maxTokens: 800, signal: input.signal });
       aiCalls++;
       const draft = readDraft(reply.content);
+      if (!draft.sql && !nudged) {
+        nudged = true;
+        attempt--;
+        messages.push(
+          { role: 'assistant', content: draft.raw },
+          {
+            role: 'user',
+            content:
+              'Do not refuse because the question is short or vague. Choose the most likely business meaning using the tables in <schema>, ' +
+              'state it in "explanation", and write the query. Reply {"sql": null, ...} only if no listed table holds the data. Reply with JSON only.',
+          },
+        );
+        continue;
+      }
       if (!draft.sql) {
         return {
           done: {

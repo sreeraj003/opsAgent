@@ -253,6 +253,27 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
     expect(seen).toHaveLength(1);
   });
 
+  it('nudges once when the model declines a vague question, and keeps a real refusal', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie);
+    sqlReplies = [
+      '{"sql": null, "explanation": "Ambiguous: who?"}',
+      '{"sql": "SELECT count(*) AS paid FROM orders", "explanation": "Orders counted"}',
+    ];
+    const res = await ask(app, cookie, body.dataSource.id, 'who got less sales');
+    expect(res.body.query).toMatchObject({ status: 'answered', interpretation: 'Orders counted' });
+    expect(aiCalls[1]!.at(-1)!.content).toMatch(/^Do not refuse because the question is short or vague/);
+    expect(aiCalls[0]![0]!.content).toContain('"less", "fewer", "least", "worst", "bottom" or "lowest"');
+
+    aiCalls = [];
+    sqlReplies = ['{"sql": null, "explanation": "x"}', '{"sql": null, "explanation": "There is no weather data."}'];
+    const refused = await ask(app, cookie, body.dataSource.id, 'what is the weather?');
+    expect(refused.body.query.status).toBe('no_query');
+    expect(refused.body.reply).toBe('There is no weather data.');
+    expect(aiCalls).toHaveLength(2);
+  });
+
   it('never sends rejected SQL to the endpoint', async () => {
     const app = makeApp();
     const cookie = await signIn(app, 'a@example.com');
