@@ -132,14 +132,24 @@ const envSchema = z.object({
   // SSRF guard: endpoints on loopback, private, link-local and other
   // non-public addresses are refused unless this is true. Development only.
   DATA_SOURCE_ALLOW_PRIVATE_HOSTS: booleanString.default(false),
-  // Kept low so a data fetch plus the AI call fit in the 30s request timeout.
-  DATA_SOURCE_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(10_000).default(8_000),
+  // Default deadline for one data API call, retries included. Each source
+  // can set its own (up to 30 s).
+  DATA_SOURCE_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(30_000).default(15_000),
+  // Retries for failed GETs (network errors, 429, 5xx), with backoff.
+  DATA_SOURCE_MAX_RETRIES: z.coerce.number().int().min(0).max(3).default(2),
+  // Max JSON body for saving a data source with its imported schema.
+  DATA_SOURCE_BODY_LIMIT: z
+    .string()
+    .regex(/^\d+(b|kb|mb)$/i, 'DATA_SOURCE_BODY_LIMIT must look like 2mb')
+    .default('2mb'),
+  // In-memory cache of query results across all sources.
+  DATA_SOURCE_CACHE_MAX_MB: z.coerce.number().int().min(1).max(1_024).default(50),
   DATA_SOURCE_MAX_RESPONSE_BYTES: z.coerce
     .number()
     .int()
     .min(1_024)
     .max(10_000_000)
-    .default(2_000_000),
+    .default(5_000_000),
   // How much of the fetched data (as JSON text) is put in front of the AI.
   DATA_SOURCE_MAX_PROMPT_CHARS: z.coerce.number().int().min(1_000).max(200_000).default(60_000),
   DATA_SOURCE_TEST_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
@@ -179,6 +189,9 @@ export type DataSourceConfig = {
   encryptionKey: Buffer | undefined;
   allowPrivateHosts: boolean;
   timeoutMs: number;
+  maxRetries: number;
+  bodyLimit: string;
+  cacheMaxBytes: number;
   maxResponseBytes: number;
   maxPromptChars: number;
   testRateLimit: { windowMs: number; max: number };
@@ -245,6 +258,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         : undefined,
       allowPrivateHosts: e.DATA_SOURCE_ALLOW_PRIVATE_HOSTS,
       timeoutMs: e.DATA_SOURCE_TIMEOUT_MS,
+      maxRetries: e.DATA_SOURCE_MAX_RETRIES,
+      bodyLimit: e.DATA_SOURCE_BODY_LIMIT,
+      cacheMaxBytes: e.DATA_SOURCE_CACHE_MAX_MB * 1024 * 1024,
       maxResponseBytes: e.DATA_SOURCE_MAX_RESPONSE_BYTES,
       maxPromptChars: e.DATA_SOURCE_MAX_PROMPT_CHARS,
       testRateLimit: {

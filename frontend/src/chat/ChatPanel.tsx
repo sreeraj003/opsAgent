@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { CHAT_LIMITS, fetchAiStatus, type AiStatus, type ChatMode } from '../api/ai'
 import { ApiError } from '../api/client'
-import type { DataSource, } from '../api/dataSources'
+import type { DataSource } from '../api/dataSources'
+import DataQueryNote from './DataQueryNote'
 import { useSpeechRecognition } from '../voice/speechRecognition'
 import { useSpeechSynthesis } from '../voice/speechSynthesis'
 import { useChat } from './useChat'
@@ -264,7 +265,7 @@ function ChatPanel({ dataSources = [], onManageDataSources }: Props) {
         {chat.messages.length === 0 && !chat.pending && (
           <p className="chat-empty">
             {dataSourceId
-              ? `Ask a question about ${dataSources.find((d) => d.id === dataSourceId)?.name ?? 'your data'}. I fetch the latest rows each time you ask.`
+              ? `Ask a question about ${dataSources.find((d) => d.id === dataSourceId)?.name ?? 'your data'}. I write a read-only query and fetch the latest rows each time you ask.`
               : mode === 'voice'
                 ? 'Ask me anything out loud. Your words and my replies appear here.'
                 : 'Type a message to start the conversation.'}
@@ -276,15 +277,7 @@ function ChatPanel({ dataSources = [], onManageDataSources }: Props) {
               {message.role === 'user' ? 'You said:' : 'Assistant said:'}
             </span>
             <p>{message.content}</p>
-            {message.dataSource && (
-              <p className="chat-source-note">
-                From {message.dataSource.name}
-                {message.dataSource.totalRows !== null &&
-                  (message.dataSource.truncated
-                    ? `, first ${message.dataSource.includedRows} of ${message.dataSource.totalRows} rows`
-                    : `, ${message.dataSource.totalRows} rows`)}
-              </p>
-            )}
+            {message.dataSource && <DataQueryNote usage={message.dataSource} />}
           </div>
         ))}
         {chat.pending && (

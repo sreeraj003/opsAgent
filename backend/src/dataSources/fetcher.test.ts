@@ -85,7 +85,7 @@ describe('fetchDataSource', () => {
 
   it('reports HTTP errors without the body', async () => {
     const err = await fetchDataSource(`${base}/forbidden`, dev).catch((e: unknown) => e);
-    expect(err).toMatchObject({ kind: 'http_status', upstreamStatus: 403 });
+    expect(err).toMatchObject({ kind: 'auth', upstreamStatus: 403 });
     expect((err as Error).message).not.toContain('nope');
   });
 

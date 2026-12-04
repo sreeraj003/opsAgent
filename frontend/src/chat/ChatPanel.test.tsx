@@ -158,9 +158,18 @@ describe('ChatPanel', () => {
       id: '0b9a1f0e-3c1d-4a7e-9f00-2b6f2f1a9c11',
       name: 'Orders',
       description: '',
-      tableSchema: 'id int',
-      endpointUrl: 'https://api.example.com/orders',
+      endpointUrl: 'https://api.example.com/query',
+      sqlParam: 'sql',
+      sqlDialect: 'postgresql' as const,
+      maxRows: 200,
       authHeaderName: null,
+      secretNames: { headers: [], query: [] },
+      timeoutMs: null,
+      cacheTtlSeconds: 60,
+      maxRequestsPerMinute: 30,
+      tableCount: 1,
+      enabledTableCount: 1,
+      lastTest: null,
       createdAt: '2026-12-04T00:00:00Z',
       updatedAt: '2026-12-04T00:00:00Z',
     }
@@ -171,7 +180,14 @@ describe('ChatPanel', () => {
           jsonResponse({
             reply: '2 orders are paid.',
             model: 'm',
-            dataSource: { name: 'Orders', totalRows: 3, includedRows: 3, truncated: false },
+            dataSource: { name: 'Orders' },
+            query: {
+              status: 'answered',
+              sql: "SELECT count(*) AS paid FROM orders WHERE status = 'paid' LIMIT 200",
+              tables: ['orders'],
+              result: { columns: ['paid'], rows: [{ paid: 2 }], totalRows: 1, returnedRows: 1, truncated: false },
+              cached: false,
+            },
           }),
         () =>
           jsonResponse(
@@ -190,7 +206,10 @@ describe('ChatPanel', () => {
     })
 
     expect(await screen.findByText('2 orders are paid.')).toBeInTheDocument()
-    expect(screen.getByText('From Orders, 3 rows')).toBeInTheDocument()
+    expect(screen.getByText('From Orders: 1 row')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Show query and data'))
+    expect(screen.getByText(/SELECT count\(\*\) AS paid FROM orders/)).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'paid' })).toBeInTheDocument()
     const body = JSON.parse(
       String(fetchMock.mock.calls.find(([url]) => url === '/api/ai/chat')![1]!.body),
     )

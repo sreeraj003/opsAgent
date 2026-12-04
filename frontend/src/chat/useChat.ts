@@ -33,14 +33,14 @@ export function useChat() {
       setPending(true)
       setError(null)
       try {
-        const { reply, dataSource } = await sendChat(history, mode, controller.signal, dataSourceId)
+        const { reply, dataSource, query } = await sendChat(history, mode, controller.signal, dataSourceId)
         update([
           ...history,
           {
             id: nextId.current++,
             role: 'assistant',
             content: reply,
-            ...(dataSource ? { dataSource } : {}),
+            ...(dataSource && query ? { dataSource: { name: dataSource.name, query } } : {}),
           },
         ])
         return reply

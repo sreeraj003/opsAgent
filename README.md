@@ -204,61 +204,104 @@ cancelled upstream when the browser disconnects.
 
 ## Data sources (Settings)
 
-**Settings > Data sources** lets each signed-in user connect a table through
-a GET API and then ask the assistant about its data. A data source has:
+**Settings > Data sources** connects the assistant to your company's existing
+query API, so people can ask business questions in plain language. The app
+never connects to the database itself: it only calls a GET endpoint you
+already run, which takes a SQL query as a query parameter and returns the
+rows as JSON.
 
-- a **name** and optional description,
-- a **GET endpoint URL** that returns the table's rows as JSON: either an
-  array, or an object with the array under `data`, `items`, `results`,
-  `rows`, `records`, `content` or `value` (up to two levels deep),
-- the **table schema** as text, typically a `CREATE TABLE` statement or a
-  column list, ideally with a short comment per column,
-- an optional **auth header** (for example `Authorization: Bearer ...` or
-  `X-Api-Key: ...`).
+How a question is answered:
 
-**Test** calls the endpoint once and shows the status, row count, size and a
-sample. In the chat, **Answer from** picks a source; each question then makes
-the backend GET the endpoint, put the schema and as many whole rows as fit in
-`DATA_SOURCE_MAX_PROMPT_CHARS` into the system prompt, and ask the model to
-answer only from that data. The reply says which source and how many rows were
-used, including when not all rows fit.
+1. The assistant picks the relevant tables from the schema you imported (an
+   extra AI call is used only when the schema is very large).
+2. It writes one read-only query in the source's SQL dialect.
+3. An independent **SQL guard** (`src/dataSources/sqlGuard.ts`, built on
+   `node-sql-parser`) parses the query and refuses anything but a single
+   `SELECT`: no writes, DDL, `INTO`, `UNION`, locking clauses, variables or
+   unknown functions. Only tables that are switched on and their visible
+   columns may be referenced (`*` is refused when a hidden column is in
+   scope). A row limit (`LIMIT`, or `TOP` for SQL Server) is always applied
+   and the query is regenerated from the parsed tree. A refused query gets
+   one repair attempt; if that also fails, nothing is sent.
+4. The approved query goes to `GET <endpoint>?<sql param>=<query>` with the
+   stored auth header and secret parameters.
+5. The assistant answers from the returned rows. The chat shows the query
+   that ran and a preview of the rows under each answer.
+
+Adding a source is a three-step wizard:
+
+- **Connection**: name, GET endpoint URL, the query parameter that carries
+  the SQL (default `sql`), the SQL dialect (PostgreSQL, MySQL, MariaDB,
+  SQLite or SQL Server), an auth header, optional extra headers and secret
+  query parameters (for example `api_key`), and limits: max rows per question,
+  timeout, result cache time and requests per minute. **Test connection**
+  reads a few rows from the first enabled table (or sends `SELECT 1`) and
+  shows the query, status, timing and rows.
+- **Tables**: import a schema export (`pg_dump --schema-only`,
+  `mysqldump --no-data`, SQLite `.schema`, a SQL Server script with `GO`
+  batches, or JSON such as `information_schema.columns` rows or
+  `{"tables": [...]}`), from a file or pasted text. Column comments
+  (`COMMENT ON`, MySQL `COMMENT '...'`, trailing `--` comments) and foreign
+  keys are kept to help the assistant. Re-importing merges: existing tables
+  keep their on/off switch and hidden columns. Choose which tables the
+  assistant may use, hide sensitive columns, and describe tables in plain words.
+- **Review**: a summary of what will be sent and allowed, then save.
+
+The endpoint may answer with an array of row objects, an object with the
+array under `data`, `items`, `results`, `rows`, `records`, `content` or
+`value` (up to two levels deep), or column-oriented
+`{"columns": [...], "rows": [[...], ...]}`.
 
 API (all require sign-in; responses are `Cache-Control: no-store`):
 
 | Method and path                    | What it does                                   |
 | ---------------------------------- | ---------------------------------------------- |
-| `GET /api/data-sources`            | List your sources                              |
+| `GET /api/data-sources`            | List your sources, plus limits and defaults    |
+| `GET /api/data-sources/:id`        | One source with its tables                     |
+| `POST /api/data-sources/parse-schema` | Parse a schema export into tables (nothing is executed) |
 | `POST /api/data-sources`           | Create one                                     |
-| `PUT /api/data-sources/:id`        | Replace one; `authHeader` omitted keeps the stored header, `null` removes it |
+| `PUT /api/data-sources/:id`        | Replace one; `authHeader` omitted keeps the stored header, `null` removes it; a secret sent without `value` keeps the stored value |
 | `DELETE /api/data-sources/:id`     | Delete one                                     |
-| `POST /api/data-sources/:id/test`  | Fetch once and report what the assistant sees  |
-| `POST /api/ai/chat` with `dataSourceId` | Answer from that source                   |
+| `POST /api/data-sources/test`      | Test unsaved settings (with `id`, reuses that source's stored secrets) |
+| `POST /api/data-sources/:id/test`  | Test a saved source and record the result      |
+| `POST /api/ai/chat` with `dataSourceId` | Answer from that source; the reply includes `query: {status, sql, tables, result, cached}` |
 
 Safeguards:
 
+- **Read-only by construction**: the SQL guard above runs on the server for
+  every query, independent of the AI, so a misbehaving model or a prompt
+  injection cannot send anything but an allowed `SELECT`. Still give the
+  endpoint a database user with read-only rights on only the tables it needs.
 - **Per-user**: every query filters on the signed-in user's id; another
   user's id answers 404, the same as an unknown one. At most 20 sources each.
-- **Secrets**: auth header values are encrypted with AES-256-GCM
-  (`DATA_SOURCE_ENCRYPTION_KEY`, bound to the user and source id) and never
-  returned to the browser or written to logs. Without the key, auth headers
-  are refused. A stored header is only sent over `https://`, and changing an
-  endpoint's host requires typing the value again, so a secret cannot be
-  redirected to another server.
+- **Secrets**: the auth header, extra headers and secret query parameters are
+  encrypted with AES-256-GCM (`DATA_SOURCE_ENCRYPTION_KEY`, bound to the user
+  and source id), never returned to the browser (only their names are) and
+  never logged; logs record ids, timings and error kinds, not questions, SQL
+  or rows. Without the key, secrets are refused. Stored secrets are only sent
+  over `https://`, and changing an endpoint's host requires typing them again,
+  so a secret cannot be redirected to another server.
 - **SSRF**: only `http(s)` URLs without embedded credentials. Loopback,
   private, link-local (including cloud metadata), CGNAT, multicast and other
   reserved addresses are refused, both for IP literals and for every address
   a host name resolves to at connect time (so DNS rebinding cannot get
   around it). Redirects are not followed. For local testing only, set
   `DATA_SOURCE_ALLOW_PRIVATE_HOSTS=true`; the server logs a warning when it is on.
-- **Limits**: one deadline per fetch (`DATA_SOURCE_TIMEOUT_MS`, at most 10 s,
-  so fetch plus AI fit in the 30 s request timeout), a response size cap
-  (`DATA_SOURCE_MAX_RESPONSE_BYTES`, compression refused so the cap holds),
-  JSON only, and a per-user limit on connection tests.
-- **Prompt injection**: the schema and data go inside delimited blocks that
-  the model is told to treat strictly as data, and any text inside them that
-  looks like a closing tag is defused. The model has no tools, so injected
-  text can at worst skew an answer; it cannot make the server do anything.
-  Replies are rendered as plain text, never HTML.
+- **Protecting your server**: one deadline per call, retries included
+  (`DATA_SOURCE_TIMEOUT_MS`, or the source's own timeout, up to 30 s); up to
+  `DATA_SOURCE_MAX_RETRIES` retries with backoff and jitter for network
+  errors, 429 (honouring `Retry-After`) and 5xx; a per-source requests-per-minute
+  limit; an in-memory result cache keyed by source and exact SQL
+  (`DATA_SOURCE_CACHE_MAX_MB`) with concurrent identical queries coalesced;
+  a response size cap (`DATA_SOURCE_MAX_RESPONSE_BYTES`, compression refused so
+  the cap holds); JSON only; and a per-user limit on connection tests.
+- **Prompt injection**: the schema, SQL and rows go inside delimited blocks
+  that the model is told to treat strictly as data, and any text inside them
+  that looks like a closing tag is defused. Replies are rendered as plain
+  text, never HTML.
+
+Sources created before the schema import existed have no tables after the
+upgrade: edit each one and import its schema.
 
 To store auth headers, generate a key once and keep it with your other
 secrets (losing it means re-entering every header):
@@ -302,11 +345,14 @@ All configuration comes from environment variables; see each app's
 | `AI_RATE_LIMIT_MAX`    | `10`                    | AI calls per IP per window                             |
 | `AI_CHAT_RATE_LIMIT_WINDOW_MS` | `60000`         | Window for the chat limit                              |
 | `AI_CHAT_RATE_LIMIT_MAX` | `20`                  | Chat turns per signed-in user per window               |
-| `DATA_SOURCE_ENCRYPTION_KEY` | *(none)*          | 32 bytes, base64. Unset means auth headers are refused |
+| `DATA_SOURCE_ENCRYPTION_KEY` | *(none)*          | 32 bytes, base64. Unset means secrets are refused      |
 | `DATA_SOURCE_ALLOW_PRIVATE_HOSTS` | `false`      | `true` lets endpoints reach localhost/private IPs (dev only) |
-| `DATA_SOURCE_TIMEOUT_MS` | `8000`                | Deadline per endpoint fetch (1000 to 10000)            |
-| `DATA_SOURCE_MAX_RESPONSE_BYTES` | `2000000`     | Largest endpoint response accepted                     |
-| `DATA_SOURCE_MAX_PROMPT_CHARS` | `60000`         | How much of the data (JSON text) goes to the model     |
+| `DATA_SOURCE_TIMEOUT_MS` | `15000`               | Default deadline per query call, retries included (1000 to 30000) |
+| `DATA_SOURCE_MAX_RETRIES` | `2`                  | Retries for network errors, 429 and 5xx (0 to 3)       |
+| `DATA_SOURCE_BODY_LIMIT` | `2mb`                 | Largest request body for saving a source with its schema |
+| `DATA_SOURCE_CACHE_MAX_MB` | `50`                | Memory for cached query results                        |
+| `DATA_SOURCE_MAX_RESPONSE_BYTES` | `5000000`     | Largest endpoint response accepted                     |
+| `DATA_SOURCE_MAX_PROMPT_CHARS` | `60000`         | Schema and rows (JSON text) sent to the model per call |
 | `DATA_SOURCE_TEST_RATE_LIMIT_WINDOW_MS` | `60000` | Window for the connection-test limit                  |
 | `DATA_SOURCE_TEST_RATE_LIMIT_MAX` | `10`         | Connection tests per user per window                   |
 
@@ -376,9 +422,12 @@ backend/migrations/     # Versioned SQL migrations
   arrive whole rather than streamed.
 - Voice depends on the browser's Web Speech API; quality and language
   support vary by browser, and it is unavailable in Firefox.
-- Data sources answer from whatever fits in the model's context
-  (`DATA_SOURCE_MAX_PROMPT_CHARS`); for large tables, point the endpoint at a
-  filtered or aggregated view. The assistant always calls the saved URL as
-  is; it cannot page through or filter the API by itself yet.
+- Data answers depend on the AI writing correct SQL. The guard guarantees a
+  query is safe, not that it is right; the chat shows the SQL so it can be
+  checked. One query per question, no joins across data sources.
+- The answer uses at most the source's row limit; when the limit is reached
+  the chat says so. Ask for totals or groupings for large tables.
+- The result cache and per-source request limit are in memory, so they are
+  per process.
 - Login rate limiting is per IP; a distributed attack from many IPs is only
   slowed by the Argon2 cost.

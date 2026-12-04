@@ -4,8 +4,8 @@ import { buildChatMessages, chatRequestSchema } from '../ai/chat.js';
 import { AiError, type AiClient, type AiErrorKind } from '../ai/client.js';
 import { requireAuth } from '../auth/session.js';
 import type { Config } from '../config.js';
+import type { DataQuestionHandler } from '../dataSources/ask.js';
 import { DataFetchError } from '../dataSources/fetcher.js';
-import type { DataSourceLoader, LoadedData } from '../dataSources/service.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 
 /** Fixed public messages: upstream details stay in the server log. */
@@ -47,7 +47,7 @@ const VOICE_MAX_TOKENS = 300;
 export function aiRouter(
   aiClient: AiClient | undefined,
   config: Config,
-  loadDataSource?: DataSourceLoader,
+  askData?: DataQuestionHandler,
 ): Router {
   const router = Router();
 
@@ -141,42 +141,67 @@ export function aiRouter(
       const started = Date.now();
       const signal = abortOnClose(res);
 
-      // Fetch the chosen data source's rows first, so the answer is grounded
-      // in what the endpoint returns right now.
-      let data: LoadedData | undefined;
       const { dataSourceId } = parsed.data;
       if (dataSourceId) {
-        if (!loadDataSource) {
+        if (!askData) {
           res.status(404).json({ error: 'Data source not found' });
           return;
         }
         try {
-          const loaded = await loadDataSource(req.user!.id, dataSourceId.toLowerCase(), signal);
-          if (!loaded) {
+          const answer = await askData(req.user!.id, dataSourceId.toLowerCase(), parsed.data, aiClient, signal);
+          if (!answer) {
             res.status(404).json({ error: 'Data source not found' });
             return;
           }
-          data = loaded;
+          // Never log the question, SQL or rows: only the outcome and sizes.
+          req.log.info(
+            {
+              dataSourceId,
+              mode: parsed.data.mode,
+              status: answer.status,
+              aiCalls: answer.aiCalls,
+              sqlChars: answer.sql?.length ?? 0,
+              tables: answer.tablesUsed.length,
+              rows: answer.result?.returnedRows,
+              cache: answer.exec?.cache,
+              attempts: answer.exec?.attempts,
+              fetchMs: answer.exec?.durationMs,
+              latencyMs: Date.now() - started,
+            },
+            'AI data question',
+          );
+          res.json({
+            reply: answer.reply,
+            model: aiClient.defaultModel,
+            dataSource: { name: answer.sourceName },
+            query: {
+              status: answer.status,
+              sql: answer.sql,
+              tables: answer.tablesUsed,
+              result: answer.result,
+              cached: answer.exec?.cache === 'hit',
+            },
+          });
         } catch (err) {
+          if (err instanceof AiError) {
+            sendAiError(res, err);
+            return;
+          }
           if (err instanceof DataFetchError) {
             if (err.kind === 'aborted') return;
-            req.log.warn(
-              { dataSourceId, fetchErrorKind: err.kind, upstreamStatus: err.upstreamStatus },
-              'Data source fetch failed',
-            );
-            // The message is written for the source's owner (no body, no secrets).
-            res.status(424).json({ error: `Could not load the data source: ${err.message}` });
+            req.log.warn({ dataSourceId, fetchErrorKind: err.kind }, 'Data source unavailable');
+            res.status(424).json({ error: `Could not use the data source: ${err.message}` });
             return;
           }
           throw err;
         }
+        return;
       }
 
       try {
-        const result = await aiClient.chat(buildChatMessages(parsed.data, data?.prompt), {
+        const result = await aiClient.chat(buildChatMessages(parsed.data), {
           ...(parsed.data.mode === 'voice' ? { maxTokens: VOICE_MAX_TOKENS } : {}),
-          // Lower temperature when answering from data: precision over flair.
-          temperature: data ? 0.2 : 0.5,
+          temperature: 0.5,
           signal,
         });
         const reply = result.content.trim();
@@ -190,34 +215,12 @@ export function aiRouter(
             model: result.model,
             mode: parsed.data.mode,
             turns: parsed.data.messages.length,
-            ...(data
-              ? {
-                  dataSourceId,
-                  dataBytes: data.bytes,
-                  dataRows: data.snapshot.totalRows,
-                  dataRowsIncluded: data.snapshot.includedRows,
-                }
-              : {}),
             latencyMs: Date.now() - started,
             usage: result.usage,
           },
           'AI chat reply',
         );
-        res.json({
-          reply,
-          model: result.model,
-          finishReason: result.finishReason,
-          ...(data
-            ? {
-                dataSource: {
-                  name: data.sourceName,
-                  totalRows: data.snapshot.totalRows ?? null,
-                  includedRows: data.snapshot.includedRows ?? null,
-                  truncated: data.snapshot.truncated,
-                },
-              }
-            : {}),
-        });
+        res.json({ reply, model: result.model, finishReason: result.finishReason });
       } catch (err) {
         if (err instanceof AiError) {
           sendAiError(res, err);

@@ -62,15 +62,7 @@ const MODE_PROMPTS: Record<ChatRequest['mode'], string> = {
   text: 'The user is typing. Use short paragraphs; plain text is preferred over heavy markdown.',
 };
 
-/**
- * Prepends the server-owned system prompt to the client's history. With a
- * data source, the fetched data goes in the same system message (some
- * models accept only one), after the rules for handling it.
- */
-export function buildChatMessages(request: ChatRequest, dataPrompt?: string): ChatMessage[] {
-  const system = `${BASE_PROMPT} ${MODE_PROMPTS[request.mode]}`;
-  return [
-    { role: 'system', content: dataPrompt ? `${system}\n\n${dataPrompt}` : system },
-    ...request.messages,
-  ];
+/** Prepends the server-owned system prompt to the client's history. */
+export function buildChatMessages(request: ChatRequest): ChatMessage[] {
+  return [{ role: 'system', content: `${BASE_PROMPT} ${MODE_PROMPTS[request.mode]}` }, ...request.messages];
 }
