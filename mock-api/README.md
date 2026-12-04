@@ -2,11 +2,12 @@
 
 A stand-in for a company's existing "run SQL over GET" endpoint, so the
 data sources feature can be tried without a real backend. It serves a
-generated SQLite database (60 customers, 10 products, 400 orders in 2026)
+generated SQLite sales database (8 regions, 16 sales reps, 120 customers,
+12 products with price and cost, 800 orders in 2026 and their line items)
 read-only, and accepts only `SELECT`/`WITH` statements.
 
 - Endpoint: `GET /query?sql=<SELECT ...>` with `Authorization: Bearer <token>`
-- Response: `{ "data": [ {...}, ... ] }`
+- Response: `{ "data": [ {...}, ... ] }`; a refused query gets 400 `{ "error": "..." }`
 - Token: `MOCK_API_TOKEN` (default `mock-token`; not a secret, never reuse it)
 - Schema to import: [`schema.sql`](schema.sql)
 

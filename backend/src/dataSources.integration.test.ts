@@ -127,6 +127,11 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
       }
       res.setHeader('Content-Type', 'application/json');
       const sql = url.searchParams.get('q') ?? '';
+      if (/sum\("?total"?\)/i.test(sql)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'no such column: total\u0000' }));
+        return;
+      }
       if (/count/i.test(sql)) {
         res.end(JSON.stringify({ rows: [{ paid: 2 }] }));
       } else {
@@ -253,6 +258,26 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
     expect(res.body.query.status).toBe('rejected');
     expect(res.body.reply).toMatch(/safety check blocked it: The column email is not available/);
     expect(seen).toHaveLength(0);
+  });
+
+  it('shows why the endpoint refused a query and lets the AI correct it once', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie);
+    sqlReplies = ['{"sql": "SELECT sum(total) AS revenue FROM orders"}', '{"sql": "SELECT count(*) AS paid FROM orders"}'];
+    const fixed = await ask(app, cookie, body.dataSource.id, 'Revenue?');
+    expect(fixed.body.query).toMatchObject({ status: 'answered', result: { rows: [{ paid: 2 }] } });
+    expect(seen).toHaveLength(2);
+    // The repair prompt carried the database's reason, fenced as untrusted.
+    expect(aiCalls[1]!.at(-1)!.content).toContain('<db_error>no such column: total</db_error>');
+
+    sqlReplies = ['{"sql": "SELECT sum(total) AS a FROM orders"}', '{"sql": "SELECT sum(total) AS b FROM orders"}'];
+    const failed = await ask(app, cookie, body.dataSource.id, 'Revenue again?');
+    expect(failed.body.query.status).toBe('failed');
+    expect(failed.body.reply).toBe(
+      'I couldn\'t get the data from "Shop": The server rejected the query (HTTP 400): no such column: total.',
+    );
+    expect(seen).toHaveLength(4);
   });
 
   it('retries a failed GET and enforces the per-source request limit', async () => {
