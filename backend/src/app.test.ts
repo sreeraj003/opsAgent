@@ -173,3 +173,12 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ DATABASE_URL, PORT: 'abc' })).toThrow(/PORT/);
   });
 });
+
+describe('AI routes in the app', () => {
+  it('are mounted behind authentication', async () => {
+    const res = await request(makeApp({ NVIDIA_API_KEY: 'nvapi-test-key-0123456789abcdef' })).get(
+      '/api/ai/status',
+    );
+    expect(res.status).toBe(401);
+  });
+});

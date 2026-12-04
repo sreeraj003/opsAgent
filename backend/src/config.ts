@@ -38,6 +38,24 @@ function isPostgresUrl(value: string): boolean {
   }
 }
 
+/**
+ * The AI provider endpoint receives the API key, so it must be https. Plain
+ * http is only accepted for a self-hosted NIM on the local machine.
+ */
+function isSafeAiBaseUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || url.search || url.hash) return false;
+    if (url.protocol === 'https:') return true;
+    return (
+      url.protocol === 'http:' &&
+      (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
+
 const booleanString = z.enum(['true', 'false']).transform((value) => value === 'true');
 
 const envSchema = z.object({
@@ -64,6 +82,34 @@ const envSchema = z.object({
   COOKIE_SECURE: booleanString.optional(),
   LOGIN_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(15 * 60_000),
   LOGIN_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(10),
+  // NVIDIA NIM (OpenAI-compatible). AI features are off when the key is unset.
+  NVIDIA_API_KEY: z
+    .string()
+    .trim()
+    .optional()
+    .transform((value) => (value ? value : undefined))
+    .pipe(
+      z
+        .string()
+        .regex(/^[\x21-\x7e]{20,512}$/, 'NVIDIA_API_KEY looks malformed')
+        .optional(),
+    ),
+  NVIDIA_BASE_URL: z
+    .string()
+    .default('https://integrate.api.nvidia.com/v1')
+    .refine(isSafeAiBaseUrl, {
+      message: 'NVIDIA_BASE_URL must be https:// (http:// only for localhost)',
+    }),
+  NVIDIA_MODEL: z
+    .string()
+    .regex(/^[A-Za-z0-9._/:-]{1,128}$/, 'NVIDIA_MODEL must be a model id like meta/llama-3.3-70b-instruct')
+    .default('meta/llama-3.3-70b-instruct'),
+  // Kept below the server's 30s request timeout.
+  NVIDIA_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(25_000).default(20_000),
+  NVIDIA_MAX_RETRIES: z.coerce.number().int().min(0).max(3).default(1),
+  NVIDIA_MAX_TOKENS: z.coerce.number().int().min(1).max(32_768).default(1024),
+  AI_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
+  AI_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(10),
 });
 
 export type Config = {
@@ -83,6 +129,18 @@ export type Config = {
     cookieName: string;
   };
   loginRateLimit: { windowMs: number; max: number };
+  ai: AiConfig;
+};
+
+export type AiConfig = {
+  /** Undefined when NVIDIA_API_KEY is unset: AI routes then answer 503. */
+  apiKey: string | undefined;
+  baseUrl: string;
+  model: string;
+  timeoutMs: number;
+  maxRetries: number;
+  maxTokens: number;
+  rateLimit: { windowMs: number; max: number };
 };
 
 /**
@@ -118,5 +176,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       cookieName: cookieSecure ? '__Host-opsagent_session' : 'opsagent_session',
     },
     loginRateLimit: { windowMs: e.LOGIN_RATE_LIMIT_WINDOW_MS, max: e.LOGIN_RATE_LIMIT_MAX },
+    ai: {
+      apiKey: e.NVIDIA_API_KEY,
+      baseUrl: e.NVIDIA_BASE_URL.replace(/\/+$/, ''),
+      model: e.NVIDIA_MODEL,
+      timeoutMs: e.NVIDIA_TIMEOUT_MS,
+      maxRetries: e.NVIDIA_MAX_RETRIES,
+      maxTokens: e.NVIDIA_MAX_TOKENS,
+      rateLimit: { windowMs: e.AI_RATE_LIMIT_WINDOW_MS, max: e.AI_RATE_LIMIT_MAX },
+    },
   };
 }

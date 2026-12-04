@@ -52,6 +52,9 @@ services:
       # Set COOKIE_SECURE=true in .env whenever this is served over HTTPS.
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      # AI stays off (routes answer 503) while NVIDIA_API_KEY is empty.
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      NVIDIA_MODEL: ${NVIDIA_MODEL:-meta/llama-3.3-70b-instruct}
     depends_on:
       migrate:
         condition: service_completed_successfully

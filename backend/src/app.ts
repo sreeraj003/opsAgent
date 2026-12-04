@@ -5,15 +5,24 @@ import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 import type { Logger } from 'pino';
 import { pinoHttp } from 'pino-http';
+import type { AiClient } from './ai/client.js';
+import { createAiClient } from './ai/nvidia.js';
 import { loadSession } from './auth/session.js';
 import type { Config } from './config.js';
 import type { Pool } from './db/pool.js';
 import { errorHandler, notFound } from './middleware/errors.js';
 import { requireTrustedOrigin } from './middleware/originCheck.js';
+import { aiRouter } from './routes/ai.js';
 import { authRouter } from './routes/auth.js';
 import { healthRouter } from './routes/health.js';
 
-export function createApp(config: Config, logger: Logger, pool: Pool): Express {
+export function createApp(
+  config: Config,
+  logger: Logger,
+  pool: Pool,
+  // Injectable so tests can use a fake; undefined when no API key is set.
+  aiClient: AiClient | undefined = createAiClient(config.ai),
+): Express {
   const app = express();
 
   app.disable('x-powered-by');
@@ -63,6 +72,7 @@ export function createApp(config: Config, logger: Logger, pool: Pool): Express {
   api.use('/health', healthRouter);
   api.use(loadSession(pool, config.session));
   api.use('/auth', authRouter(pool, config));
+  api.use('/ai', aiRouter(aiClient, config));
   app.use('/api', api);
 
   app.use(notFound);
