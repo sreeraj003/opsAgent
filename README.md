@@ -229,7 +229,7 @@ All configuration comes from environment variables; see each app's
 
 | `NVIDIA_API_KEY`       | *(none)*                | NVIDIA NIM key. Unset means AI is off.                 |
 | `NVIDIA_BASE_URL`      | `https://integrate.api.nvidia.com/v1` | `https://` only (`http://localhost` allowed) |
-| `NVIDIA_MODEL`         | `meta/llama-3.3-70b-instruct` | Default chat model id                            |
+| `NVIDIA_MODEL`         | `nvidia/nemotron-3.5-lightning-30b-a3b` | Default chat model id                            |
 | `NVIDIA_TIMEOUT_MS`    | `20000`                 | Deadline per AI call, retries included (max 25000)     |
 | `NVIDIA_MAX_RETRIES`   | `1`                     | Retries on 429, 5xx and network errors (max 3)         |
 | `NVIDIA_MAX_TOKENS`    | `1024`                  | Cap on generated tokens per call                       |

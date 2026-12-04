@@ -102,8 +102,8 @@ const envSchema = z.object({
     }),
   NVIDIA_MODEL: z
     .string()
-    .regex(/^[A-Za-z0-9._/:-]{1,128}$/, 'NVIDIA_MODEL must be a model id like meta/llama-3.3-70b-instruct')
-    .default('meta/llama-3.3-70b-instruct'),
+    .regex(/^[A-Za-z0-9._/:-]{1,128}$/, 'NVIDIA_MODEL must be a model id like nvidia/nemotron-3.5-lightning-30b-a3b')
+    .default('nvidia/nemotron-3.5-lightning-30b-a3b'),
   // Kept below the server's 30s request timeout.
   NVIDIA_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(25_000).default(20_000),
   NVIDIA_MAX_RETRIES: z.coerce.number().int().min(0).max(3).default(1),

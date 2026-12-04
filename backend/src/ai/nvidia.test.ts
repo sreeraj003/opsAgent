@@ -9,7 +9,7 @@ const KEY = 'nvapi-test-key-0123456789abcdef';
 const baseConfig: AiConfig & { apiKey: string } = {
   apiKey: KEY,
   baseUrl: 'https://integrate.api.nvidia.com/v1',
-  model: 'meta/llama-3.3-70b-instruct',
+  model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   timeoutMs: 1_000,
   maxRetries: 1,
   maxTokens: 256,
@@ -19,7 +19,7 @@ const baseConfig: AiConfig & { apiKey: string } = {
 
 const okBody = {
   id: 'x',
-  model: 'meta/llama-3.3-70b-instruct',
+  model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
   choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
   usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 },
 };
@@ -45,7 +45,7 @@ describe('NvidiaClient.chat', () => {
 
     expect(result).toEqual({
       content: 'pong',
-      model: 'meta/llama-3.3-70b-instruct',
+      model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
       finishReason: 'stop',
       usage: { promptTokens: 10, completionTokens: 1, totalTokens: 11 },
     });
@@ -53,7 +53,7 @@ describe('NvidiaClient.chat', () => {
     expect(url).toBe('https://integrate.api.nvidia.com/v1/chat/completions');
     expect((init!.headers as Record<string, string>).Authorization).toBe(`Bearer ${KEY}`);
     expect(JSON.parse(init!.body as string)).toEqual({
-      model: 'meta/llama-3.3-70b-instruct',
+      model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
       messages: [{ role: 'user', content: 'ping' }],
       max_tokens: 8,
       temperature: 0,
@@ -78,6 +78,15 @@ describe('NvidiaClient.chat', () => {
     await expect(makeClient(fetchFn).chat([{ role: 'user', content: 'x' }])).rejects.toMatchObject({
       kind: 'auth',
       upstreamStatus: 401,
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps 410 (retired model) to invalid_request without retrying', async () => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({}, 410));
+    await expect(makeClient(fetchFn).chat([{ role: 'user', content: 'x' }])).rejects.toMatchObject({
+      kind: 'invalid_request',
+      upstreamStatus: 410,
     });
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
@@ -166,7 +175,7 @@ describe('AI config', () => {
 
   it('creates a client when a key is set', () => {
     const config = loadConfig({ ...env, NVIDIA_API_KEY: KEY });
-    expect(createAiClient(config.ai)?.defaultModel).toBe('meta/llama-3.3-70b-instruct');
+    expect(createAiClient(config.ai)?.defaultModel).toBe('nvidia/nemotron-3.5-lightning-30b-a3b');
   });
 
   it('refuses a plain-http base URL except on localhost', () => {

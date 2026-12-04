@@ -11,7 +11,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 const USER = { id: 'u1', email: 'admin@example.com' }
 const AI_STATUS = () =>
-  jsonResponse({ configured: true, provider: 'nvidia', model: 'meta/llama-3.3-70b-instruct' })
+  jsonResponse({ configured: true, provider: 'nvidia', model: 'nvidia/nemotron-3.5-lightning-30b-a3b' })
 
 type Route = (init?: RequestInit) => Response | Promise<Response>
 

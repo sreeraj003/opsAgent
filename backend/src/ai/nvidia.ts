@@ -40,6 +40,12 @@ function errorForStatus(status: number): AiError {
     return new AiError('auth', `NVIDIA API rejected the API key (HTTP ${status})`, { status });
   }
   if (status === 429) return new AiError('rate_limited', 'NVIDIA API rate limit hit', { status });
+  if (status === 410) {
+    // NVIDIA answers 410 Gone for models that have reached end of life.
+    return new AiError('invalid_request', 'NVIDIA API says the model is retired (HTTP 410)', {
+      status,
+    });
+  }
   if (status === 400 || status === 404 || status === 413 || status === 422) {
     // 404 here usually means the model id is unknown to the account.
     return new AiError('invalid_request', `NVIDIA API rejected the request (HTTP ${status})`, {
