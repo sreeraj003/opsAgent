@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent } from 'react'
 import { login, type User } from './api/auth'
 import { ApiError } from './api/client'
+import BrandMark from './BrandMark'
 
 type Props = {
   onSignedIn: (user: User) => void
@@ -30,10 +31,31 @@ function LoginPage({ onSignedIn, notice }: Props) {
   }
 
   return (
-    <main className="container auth-page">
-      <h1>OpsAgent</h1>
-      <section aria-labelledby="login-heading" className="card">
+    <main className="auth-page">
+      <div className="auth-backdrop" aria-hidden="true">
+        <span className="auth-glow auth-glow-a" />
+        <span className="auth-glow auth-glow-b" />
+      </div>
+      <section className="auth-hero" aria-labelledby="app-title">
+        <div className="agent-core" aria-hidden="true">
+          <span className="agent-ring agent-ring-outer" />
+          <span className="agent-ring agent-ring-inner" />
+          <span className="agent-core-dot" />
+        </div>
+        <h1 id="app-title" className="auth-title">
+          <BrandMark size={36} />
+          OpsAgent
+        </h1>
+        <p className="auth-tagline">Your AI operations agent. Talk to it, or type.</p>
+        <ul className="auth-features">
+          <li>Voice-first chat</li>
+          <li>Text mode any time</li>
+          <li>Private, signed-in sessions</li>
+        </ul>
+      </section>
+      <section aria-labelledby="login-heading" className="card auth-card">
         <h2 id="login-heading">Sign in</h2>
+        <p className="auth-card-intro">Sign in to start a conversation with your agent.</p>
         {notice && !error && (
           <p role="status" className="notice">
             {notice}

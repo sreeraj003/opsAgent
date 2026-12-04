@@ -15,6 +15,8 @@ type RequestOptions = {
   method?: 'GET' | 'POST'
   body?: unknown
   signal?: AbortSignal
+  /** Defaults to 10 seconds. */
+  timeoutMs?: number
 }
 
 /**
@@ -23,8 +25,8 @@ type RequestOptions = {
  * Returns undefined for 204 responses.
  */
 export async function requestJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, signal } = options
-  const timeout = AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
+  const { method = 'GET', body, signal, timeoutMs = DEFAULT_TIMEOUT_MS } = options
+  const timeout = AbortSignal.timeout(timeoutMs)
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
 
   const headers: Record<string, string> = { Accept: 'application/json' }
