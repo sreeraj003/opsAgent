@@ -83,5 +83,18 @@ services:
       backend:
         condition: service_healthy
 
+  # Development only: a mock company query API with sample data, started with
+  #   docker compose --profile mock up -d --build
+  # The backend reaches it as http://mock-api:9200/query, which needs
+  # DATA_SOURCE_ALLOW_PRIVATE_HOSTS=true in .env (it is a private address).
+  mock-api:
+    build: ./mock-api
+    profiles: ["mock"]
+    restart: unless-stopped
+    environment:
+      MOCK_API_TOKEN: ${MOCK_API_TOKEN:-mock-token}
+    ports:
+      - "127.0.0.1:${MOCK_API_PORT:-9200}:9200"
+
 volumes:
   pgdata:

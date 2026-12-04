@@ -303,6 +303,28 @@ Safeguards:
 Sources created before the schema import existed have no tables after the
 upgrade: edit each one and import its schema.
 
+### Try it with the mock API
+
+`mock-api/` is a stand-in for a company query API with sample data
+(customers, products, orders and order items for 2026), for local testing
+only. It runs read-only SQLite and accepts only `SELECT`.
+
+1. In `.env`, set `DATA_SOURCE_ALLOW_PRIVATE_HOSTS=true` (the mock is on the
+   private Docker network) and make sure `DATA_SOURCE_ENCRYPTION_KEY` is set.
+2. Start everything including the mock:
+   `docker compose --profile mock up -d --build`
+3. In **Settings > Data sources > Add data source**:
+   - GET endpoint URL: `http://mock-api:9200/query`
+   - SQL query parameter: `sql`, SQL dialect: **SQLite**
+   - Header name `Authorization`, value `Bearer mock-token`
+   - **Test connection**, then **Next**, import `mock-api/schema.sql`,
+     hide `customers.email` if you like, **Next**, **Save**.
+4. In the chat, pick the source under **Answer from** and ask, for example
+   "What was paid revenue by customer segment?"
+
+Set `DATA_SOURCE_ALLOW_PRIVATE_HOSTS` back to `false` for anything other
+than local testing.
+
 To store auth headers, generate a key once and keep it with your other
 secrets (losing it means re-entering every header):
 
