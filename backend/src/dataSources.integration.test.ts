@@ -42,6 +42,7 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
   let failNext = 0;
   let aiCalls: ChatMessage[][] = [];
   let sqlReplies: string[] = [];
+  let answerReplies: string[] = [];
 
   const aiClient: AiClient = {
     provider: 'nvidia',
@@ -50,9 +51,12 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
       aiCalls.push([...messages]);
       const system = messages[0]!.content;
       if (system.includes('You write SQL')) {
-        return { content: sqlReplies.shift() ?? '{"sql": null, "explanation": "none"}', model: 'm', finishReason: 'stop', usage: null };
+        const next = sqlReplies.shift() ?? '{"sql": null, "explanation": "none"}';
+        // "!cut!" marks a reply cut off at the token limit.
+        const cut = next.startsWith('!cut!');
+        return { content: cut ? next.slice(5) : next, model: 'm', finishReason: cut ? 'length' : 'stop', usage: null };
       }
-      return { content: 'Two orders are paid.', model: 'm', finishReason: 'stop', usage: null };
+      return { content: answerReplies.shift() ?? 'Two orders are paid.', model: 'm', finishReason: 'stop', usage: null };
     }),
   };
 
@@ -153,6 +157,7 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
     seen = [];
     aiCalls = [];
     sqlReplies = [];
+    answerReplies = [];
     failNext = 0;
   });
 
@@ -251,6 +256,44 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
     const again = await ask(app, cookie, body.dataSource.id);
     expect(again.body.query.cached).toBe(true);
     expect(seen).toHaveLength(1);
+  });
+
+  it('nudges once when the model declines a vague question, and keeps a real refusal', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie);
+    sqlReplies = [
+      '{"sql": null, "explanation": "Ambiguous: who?"}',
+      '{"sql": "SELECT count(*) AS paid FROM orders", "explanation": "Orders counted"}',
+    ];
+    const res = await ask(app, cookie, body.dataSource.id, 'who got less sales');
+    expect(res.body.query).toMatchObject({ status: 'answered', interpretation: 'Orders counted' });
+    expect(aiCalls[1]!.at(-1)!.content).toMatch(/^Do not refuse because the question is short or vague/);
+    expect(aiCalls[0]![0]!.content).toContain('"less", "fewer", "least", "worst", "bottom" or "lowest"');
+
+    aiCalls = [];
+    sqlReplies = ['{"sql": null, "explanation": "x"}', '{"sql": null, "explanation": "There is no weather data."}'];
+    const refused = await ask(app, cookie, body.dataSource.id, 'what is the weather?');
+    expect(refused.body.query.status).toBe('no_query');
+    expect(refused.body.reply).toBe('There is no weather data.');
+    expect(aiCalls).toHaveLength(2);
+  });
+
+  it('retries a cut-off or empty AI reply once, and says so when it stays incomplete', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie, { cacheTtlSeconds: 0 });
+    sqlReplies = ['!cut!{"sql": "SELECT count(*) AS paid FROM orders JOIN', '{"sql": "SELECT count(*) AS paid FROM orders"}'];
+    answerReplies = ['', 'Two are paid.'];
+    const ok = await ask(app, cookie, body.dataSource.id);
+    expect(ok.body.query.status).toBe('answered');
+    expect(ok.body.reply).toBe('Two are paid.');
+    expect(aiCalls).toHaveLength(4);
+
+    sqlReplies = ['!cut!{"sql": "SELECT', '!cut!{"sql": "SEL'];
+    const cut = await ask(app, cookie, body.dataSource.id, 'again');
+    expect(cut.body.query.status).toBe('failed');
+    expect(cut.body.reply).toBe('The AI service sent an incomplete reply, so no query was run. Please ask again.');
   });
 
   it('never sends rejected SQL to the endpoint', async () => {

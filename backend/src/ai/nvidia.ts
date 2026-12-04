@@ -87,7 +87,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
  * fetch, so no SDK dependency is needed.
  *
  * One deadline (NVIDIA_TIMEOUT_MS) covers all attempts, so retries can never
- * push a request past the server's own request timeout.
+ * stretch a call past it.
  */
 export class NvidiaClient implements AiClient {
   readonly provider = 'nvidia';

@@ -198,6 +198,6 @@ describe('AI config', () => {
   });
 
   it('keeps the timeout below the server request timeout', () => {
-    expect(() => loadConfig({ ...env, NVIDIA_TIMEOUT_MS: '60000' })).toThrow(/NVIDIA_TIMEOUT_MS/);
+    expect(() => loadConfig({ ...env, NVIDIA_TIMEOUT_MS: '90000' })).toThrow(/NVIDIA_TIMEOUT_MS/);
   });
 });

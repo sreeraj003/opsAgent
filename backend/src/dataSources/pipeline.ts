@@ -107,6 +107,9 @@ export function extractJson(content: string): Record<string, unknown> | undefine
   }
 }
 
+// Room for the query JSON; reasoning models use part of it for thinking.
+const SQL_MAX_TOKENS = 1_500;
+
 function lastQuestion(request: ChatRequest): string {
   return request.messages.at(-1)!.content;
 }
@@ -182,7 +185,10 @@ function sqlPrompt(input: PipelineInput, tables: StoredTable[]): string {
     '- Short or vague questions are normal. Do not refuse them: pick the most likely business meaning and answer it.',
     '  For example "sales" means revenue (the order or line amount) from orders that are not cancelled; "who" means',
     '  the person or party responsible, such as a sales rep when the schema has one, otherwise the customer;',
-    '  "more", "best" or "top" means rank by that measure, highest first; no period given means all available data.',
+    '  "more", "most", "best", "top" or "highest" means rank by that measure, highest first;',
+    '  "less", "fewer", "least", "worst", "bottom" or "lowest" means rank by that measure, lowest first',
+    '  (include those with no sales as zero when a LEFT JOIN makes that possible); no period given means all available data.',
+    '- A follow-up like "and the lowest?" or "who got less" reuses the subject of the previous question.',
     '- In "explanation", state the interpretation you chose in plain words, e.g. "Sales reps ranked by revenue from non-cancelled orders".',
     'Reply with JSON only, no prose: {"sql": "<the query>", "explanation": "<one short sentence>"}.',
     'Reply {"sql": null, "explanation": "<why, and what data would be needed>"} only when no listed table holds the data needed.',
@@ -194,17 +200,20 @@ function sqlPrompt(input: PipelineInput, tables: StoredTable[]): string {
 
 type Draft = { sql: string | null; explanation: string; raw: string };
 
-function readDraft(content: string): Draft {
+export function readDraft(content: string): Draft {
   const json = extractJson(content);
-  if (json) {
+  if (json && ('sql' in json || 'explanation' in json)) {
     const sql = typeof json.sql === 'string' && json.sql.trim() ? json.sql.trim() : null;
     const explanation = typeof json.explanation === 'string' ? json.explanation.trim() : '';
     return { sql, explanation, raw: content };
   }
-  // Some models answer with a bare code block.
+  // Some models answer with a code block or prose around the query. Whatever
+  // is found still has to pass the guard.
   const block = /```(?:sql)?\s*([\s\S]*?)```/i.exec(content);
-  const sql = (block?.[1] ?? content).trim();
-  return { sql: /^\s*(with|select)\b/i.test(sql) ? sql : null, explanation: '', raw: content };
+  const candidate = (block?.[1] ?? content).trim();
+  // Only something shaped like a query: WITH x AS ( ... or SELECT ... FROM.
+  const start = candidate.search(/\bwith\s+\w+\s+as\s*\(|\bselect\b(?=[\s\S]*\bfrom\b)/i);
+  return { sql: start >= 0 ? candidate.slice(start).trim() : null, explanation: '', raw: content };
 }
 
 function previewRows(rows: Record<string, unknown>[]): Record<string, unknown>[] {
@@ -219,6 +228,26 @@ function previewRows(rows: Record<string, unknown>[]): Record<string, unknown>[]
     }
     return out;
   });
+}
+
+/**
+ * One AI call that is retried once when the reply comes back empty or cut
+ * off at the token limit (seen with larger reasoning models), with twice the
+ * token budget. `incomplete` is true when the retry did not help either.
+ */
+async function completeChat(
+  ai: AiClient,
+  messages: ChatMessage[],
+  options: { temperature: number; maxTokens?: number; signal: AbortSignal },
+): Promise<{ content: string; calls: number; incomplete: boolean }> {
+  let budget = options.maxTokens;
+  for (let call = 1; ; call++) {
+    const reply = await ai.chat(messages, { ...options, ...(budget ? { maxTokens: budget } : {}) });
+    const content = reply.content.trim();
+    const incomplete = !content || reply.finishReason === 'length';
+    if (!incomplete || call === 2) return { content, calls: call, incomplete };
+    if (budget) budget *= 2;
+  }
 }
 
 export async function answerFromData(input: PipelineInput): Promise<DataAnswer> {
@@ -240,13 +269,40 @@ export async function answerFromData(input: PipelineInput): Promise<DataAnswer> 
 
   // Writes SQL and runs it through the guard; one repair attempt when the
   // guard refuses it. Returns the approved query or a finished answer.
+  // Models sometimes decline a short question the schema can answer; they
+  // get one nudge to commit to an interpretation before we give up.
+  let nudged = false;
   const writeQuery = async (
     attempts: number,
   ): Promise<{ approved: { sql: string; tables: string[] }; explanation: string } | { done: DataAnswer }> => {
     for (let attempt = 0; attempt < attempts; attempt++) {
-      const reply = await input.ai.chat(messages, { temperature: 0, maxTokens: 800, signal: input.signal });
-      aiCalls++;
+      const reply = await completeChat(input.ai, messages, { temperature: 0, maxTokens: SQL_MAX_TOKENS, signal: input.signal });
+      aiCalls += reply.calls;
       const draft = readDraft(reply.content);
+      if (!draft.sql && !draft.explanation && reply.incomplete) {
+        return {
+          done: {
+            ...base,
+            status: 'failed',
+            reply: 'The AI service sent an incomplete reply, so no query was run. Please ask again.',
+            aiCalls,
+          },
+        };
+      }
+      if (!draft.sql && !nudged) {
+        nudged = true;
+        attempt--;
+        messages.push(
+          { role: 'assistant', content: draft.raw },
+          {
+            role: 'user',
+            content:
+              'Do not refuse because the question is short or vague. Choose the most likely business meaning using the tables in <schema>, ' +
+              'state it in "explanation", and write the query. Reply {"sql": null, ...} only if no listed table holds the data. Reply with JSON only.',
+          },
+        );
+        continue;
+      }
       if (!draft.sql) {
         return {
           done: {
@@ -354,15 +410,15 @@ export async function answerFromData(input: PipelineInput): Promise<DataAnswer> 
     `<sql>\n${fence(approved.sql)}\n</sql>`,
     `<results format="json">\n${fence(snapshot.text)}\n</results>`,
   ].join('\n');
-  const answer = await input.ai.chat([{ role: 'system', content: answerSystem }, ...history(input.request)], {
+  const answer = await completeChat(input.ai, [{ role: 'system', content: answerSystem }, ...history(input.request)], {
     temperature: 0.2,
     ...(input.maxAnswerTokens ? { maxTokens: input.maxAnswerTokens } : {}),
     signal: input.signal,
   });
-  aiCalls++;
+  aiCalls += answer.calls;
 
   return {
-    reply: answer.content.trim() || 'The query ran, but I could not summarize the results.',
+    reply: answer.content || 'The query ran, but the AI did not summarize the results. The rows are shown below.',
     status: 'answered',
     interpretation: interpretation.slice(0, 300) || undefined,
     sql: approved.sql,
