@@ -1,7 +1,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { fetchDataSource } from './fetcher.js';
+import { errorDetail, fetchDataSource } from './fetcher.js';
 
 let server: http.Server;
 let base: string;
@@ -104,3 +104,16 @@ describe('fetchDataSource', () => {
     await expect(fetchDataSource(`${base}/slow`, dev)).rejects.toMatchObject({ kind: 'timeout' });
   });
 });
+
+describe('errorDetail', () => {
+  it('extracts a short, printable reason from an error body', () => {
+    expect(errorDetail('{"error":"no such column: x"}')).toBe('no such column: x');
+    expect(errorDetail('{"message":"bad\\nsql"}')).toBe('bad sql');
+    expect(errorDetail('{"error":{"message":"syntax error"}}')).toBe('syntax error');
+    expect(errorDetail('plain text reason')).toBe('plain text reason');
+    expect(errorDetail('<!DOCTYPE html><html>500</html>')).toBeUndefined();
+    expect(errorDetail('{"ok":false}')).toBeUndefined();
+    expect(errorDetail('x'.repeat(500))).toHaveLength(301);
+  });
+});
+

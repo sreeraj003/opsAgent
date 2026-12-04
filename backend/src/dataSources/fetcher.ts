@@ -38,13 +38,16 @@ export class DataFetchError extends Error {
   readonly upstreamStatus: number | undefined;
   /** Server-requested wait (Retry-After), when it sent one. */
   readonly retryAfterMs: number | undefined;
+  /** The endpoint's own short explanation of a rejected request, when it gave one. */
+  readonly detail: string | undefined;
 
-  constructor(kind: FetchErrorKind, message: string, status?: number, retryAfterMs?: number) {
+  constructor(kind: FetchErrorKind, message: string, status?: number, retryAfterMs?: number, detail?: string) {
     super(message);
     this.name = 'DataFetchError';
     this.kind = kind;
     this.upstreamStatus = status;
     this.retryAfterMs = retryAfterMs;
+    this.detail = detail;
   }
 }
 
@@ -56,8 +59,37 @@ function parseRetryAfter(value: string | undefined): number | undefined {
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
 }
 
+const MAX_ERROR_BODY_BYTES = 4_096;
+export const MAX_ERROR_DETAIL_CHARS = 300;
+
+/**
+ * Pulls a short, printable reason out of an error body: `error`, `message`
+ * or `detail` from JSON (string or { message }), otherwise the text itself.
+ */
+export function errorDetail(body: string): string | undefined {
+  let text = body.replace(/^\uFEFF/, '').trim();
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === 'object') {
+      const record = parsed as Record<string, unknown>;
+      const value = [record.error, record.message, record.detail, record.title].find(
+        (v) => typeof v === 'string' || (v && typeof v === 'object' && typeof (v as { message?: unknown }).message === 'string'),
+      );
+      if (value === undefined) return undefined;
+      text = typeof value === 'string' ? value : String((value as { message: string }).message);
+    } else if (typeof parsed === 'string') text = parsed;
+  } catch {
+    // Not JSON: an HTML page carries no useful reason.
+    if (/^<(!doctype|html)/i.test(text)) return undefined;
+  }
+  // oxlint-disable-next-line no-control-regex -- stripping them is the point.
+  text = text.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!text) return undefined;
+  return text.length > MAX_ERROR_DETAIL_CHARS ? `${text.slice(0, MAX_ERROR_DETAIL_CHARS)}…` : text;
+}
+
 /** Maps a non-2xx status to an error that says what to check. */
-export function errorForStatus(status: number, retryAfter?: string): DataFetchError {
+export function errorForStatus(status: number, retryAfter?: string, detail?: string): DataFetchError {
   const wait = parseRetryAfter(retryAfter);
   if (status === 401 || status === 403) {
     return new DataFetchError(
@@ -80,7 +112,15 @@ export function errorForStatus(status: number, retryAfter?: string): DataFetchEr
   if (status >= 500) {
     return new DataFetchError('server_error', `The server had an error (HTTP ${status})`, status, wait);
   }
-  return new DataFetchError('http_status', `The server rejected the request (HTTP ${status})`, status);
+  return new DataFetchError(
+    'http_status',
+    detail
+      ? `The server rejected the query (HTTP ${status}): ${detail}`
+      : `The server rejected the request (HTTP ${status})`,
+    status,
+    undefined,
+    detail,
+  );
 }
 
 export type FetchOptions = {
@@ -228,7 +268,15 @@ export async function fetchDataSource(rawUrl: string, options: FetchOptions): Pr
     }
     if (status < 200 || status >= 300) {
       const retryAfter = response.headers['retry-after'];
-      throw errorForStatus(status, Array.isArray(retryAfter) ? retryAfter[0] : retryAfter);
+      // A 4xx usually means the query itself was refused; the endpoint's
+      // reason (e.g. "no such column") tells the user and the AI what to fix.
+      let detail: string | undefined;
+      if (status >= 400 && status < 500 && ![401, 403, 404, 410, 429].includes(status)) {
+        detail = await readBody(response, MAX_ERROR_BODY_BYTES)
+          .then((body) => errorDetail(body.toString('utf8')))
+          .catch(() => undefined);
+      }
+      throw errorForStatus(status, Array.isArray(retryAfter) ? retryAfter[0] : retryAfter, detail);
     }
     const declared = Number(response.headers['content-length']);
     if (Number.isFinite(declared) && declared > options.maxResponseBytes) {

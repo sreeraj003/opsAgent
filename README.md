@@ -295,6 +295,10 @@ Safeguards:
   (`DATA_SOURCE_CACHE_MAX_MB`) with concurrent identical queries coalesced;
   a response size cap (`DATA_SOURCE_MAX_RESPONSE_BYTES`, compression refused so
   the cap holds); JSON only; and a per-user limit on connection tests.
+- **Query errors**: when the endpoint refuses a query with a 4xx, its short
+  reason (from `error`, `message` or `detail`, at most 300 characters) is
+  shown to the user and given to the AI, fenced as untrusted text, for one
+  corrected query, which goes through the guard again.
 - **Prompt injection**: the schema, SQL and rows go inside delimited blocks
   that the model is told to treat strictly as data, and any text inside them
   that looks like a closing tag is defused. Replies are rendered as plain
@@ -302,6 +306,31 @@ Safeguards:
 
 Sources created before the schema import existed have no tables after the
 upgrade: edit each one and import its schema.
+
+### Try it with the mock API
+
+`mock-api/` is a stand-in for a company query API with a sample sales
+database (regions, sales reps, 120 customers, 12 products with prices and
+costs, 800 orders in 2026 and their line items), for local testing only. It
+runs read-only SQLite and accepts only `SELECT`; a refused query gets a 400
+with the reason, which the chat shows and the assistant uses to correct the
+query once.
+
+1. In `.env`, set `DATA_SOURCE_ALLOW_PRIVATE_HOSTS=true` (the mock is on the
+   private Docker network) and make sure `DATA_SOURCE_ENCRYPTION_KEY` is set.
+2. Start everything including the mock:
+   `docker compose --profile mock up -d --build`
+3. In **Settings > Data sources > Add data source**:
+   - GET endpoint URL: `http://mock-api:9200/query`
+   - SQL query parameter: `sql`, SQL dialect: **SQLite**
+   - Header name `Authorization`, value `Bearer mock-token`
+   - **Test connection**, then **Next**, import `mock-api/schema.sql`,
+     hide `email` and `phone` if you like, **Next**, **Save**.
+4. In the chat, pick the source under **Answer from** and ask, for example
+   "What is our total profit?" or "Revenue by zone this year?"
+
+Set `DATA_SOURCE_ALLOW_PRIVATE_HOSTS` back to `false` for anything other
+than local testing.
 
 To store auth headers, generate a key once and keep it with your other
 secrets (losing it means re-entering every header):
