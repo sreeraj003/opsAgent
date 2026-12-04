@@ -144,21 +144,58 @@ How it works and why:
   `CORS_ORIGINS`.
 - **Brute force**: failed logins are limited per IP (`LOGIN_RATE_LIMIT_*`).
 
-## AI (NVIDIA NIM)
+## AI providers (xAI Grok and NVIDIA NIM)
 
-The backend talks to [NVIDIA NIM](https://build.nvidia.com) through its
-OpenAI-compatible API (`POST {NVIDIA_BASE_URL}/chat/completions`, Bearer
-auth). It uses Node's built-in `fetch`, so there is no SDK dependency.
+The backend talks to OpenAI-compatible chat APIs (`POST {BASE_URL}/chat/completions`,
+Bearer auth) with Node's built-in `fetch`, so there is no SDK dependency.
+Two providers are built in:
 
-1. Get a key at build.nvidia.com (it starts with `nvapi-`).
-2. Put it in `backend/.env` (local dev) or the root `.env` (Docker) as
-   `NVIDIA_API_KEY`, then restart the backend.
-3. Sign in and call `POST /api/ai/ping`; it sends a one-word prompt and
-   returns the model, reply and latency.
+- **xAI (Grok)**: key from [console.x.ai](https://console.x.ai), starts with
+  `xai-`. Set `XAI_API_KEY` (or `GROK_AI_API_KEY`). Default model `grok-4.7`.
+- **NVIDIA NIM**: key from [build.nvidia.com](https://build.nvidia.com),
+  starts with `nvapi-`. Set `NVIDIA_API_KEY`.
+
+When both keys are set, Grok answers first and NVIDIA takes over when Grok
+fails (timeouts, 5xx, rate limits, a refused key or request). Change the
+order with `AI_PROVIDER` / `AI_FALLBACK_PROVIDER` (`none` turns the fallback
+off). Put the keys in `backend/.env` (local dev) or the root `.env` (Docker),
+restart the backend, sign in and call `POST /api/ai/ping`.
+
+How calls are made reliable and cheap:
+
+- **Per-step models and budgets**: `AI_SQL_MODEL`, `AI_ANSWER_MODEL` and
+  `AI_CHAT_MODEL` pick models per step (pin exact versions); the SQL step gets
+  `AI_SQL_MAX_TOKENS` (4096) and the answer `AI_ANSWER_MAX_TOKENS` (1536).
+- **Structured SQL output**: the SQL step runs at temperature 0 and asks for a
+  JSON object (`sql`, `explanation`) through `response_format` with a JSON
+  schema. A provider that refuses the schema is retried once without it and
+  the reply is parsed and validated on the server.
+- **Cut-off replies**: a reply that stopped at the token limit (or came back
+  empty) is never used: partial SQL is never run. It is retried once with
+  double the budget on the fallback lane, otherwise the user gets a clear
+  message.
+- **Retries**: only 429, 5xx and network errors are retried, with exponential
+  backoff and jitter, inside one deadline per call (`AI_TIMEOUT_MS`).
+- **Circuit breaker**: after `AI_BREAKER_FAILURES` failures in a row a
+  provider is skipped for `AI_BREAKER_COOLDOWN_MS`, so users go straight to
+  the fallback instead of waiting for timeouts.
+- **Per-question deadline and concurrency**: all calls for one data question
+  must finish within `DATA_QUESTION_DEADLINE_MS` (504 otherwise), and each
+  user may run `DATA_QUESTION_MAX_CONCURRENT` questions at once (429 beyond).
+
+### Self-hosting a NIM
+
+To run the model on your own GPU instead of the hosted API, start an NVIDIA
+NIM container (it serves the same OpenAI-compatible API, by default on port
+8000) and point the backend at it: `NVIDIA_BASE_URL=http://localhost:8000/v1`
+(plain `http://` is only accepted for `localhost`; use `https://` for any
+other host) and `NVIDIA_MODEL` set to the model the NIM serves. A self-hosted
+NIM still needs `NVIDIA_API_KEY` set (any value your NIM accepts) for the
+provider to switch on.
 
 | Endpoint             | Purpose                                                    |
 | -------------------- | ---------------------------------------------------------- |
-| `GET /api/ai/status` | `{ configured, provider, model }`, no upstream call        |
+| `GET /api/ai/status` | `{ configured, provider, model, fallback }`, no upstream call |
 | `POST /api/ai/ping`  | Tiny live round trip to prove key, model and network work  |
 | `POST /api/ai/chat`  | One assistant turn: `{ messages, mode }` → `{ reply, model, finishReason }` |
 
@@ -190,11 +227,11 @@ API: speech recognition for input and speech synthesis for replies, so no
 audio reaches this backend. Chrome, Edge and Safari support it (Chrome sends
 the audio to Google's speech service to transcribe it); in browsers without
 it, such as Firefox, the app starts in text mode and explains why. Microphone
-access needs `http://localhost` or HTTPS. When `NVIDIA_API_KEY` is unset the
+access needs `http://localhost` or HTTPS. When no AI provider key is set the
 chat shows an "AI is not configured" notice and stays off.
 
 For new features, depend on the `AiClient` type in `src/ai/client.ts` and use
-the instance `createApp` receives (`createAiClient` in `src/ai/nvidia.ts`
+the instance `createApp` receives (`createAiClient` in `src/ai/providers.ts`
 builds it from config; tests pass a fake). `chat(messages, options)` returns
 `{ content, model, finishReason, usage }` or throws an `AiError` whose `kind`
 (`auth`, `rate_limited`, `timeout`, `unavailable`, ...) routes map to fixed
@@ -364,12 +401,27 @@ All configuration comes from environment variables; see each app's
 | `LOGIN_RATE_LIMIT_WINDOW_MS` | `900000`          | Failed-login window                                    |
 | `LOGIN_RATE_LIMIT_MAX` | `10`                    | Failed logins per IP per window                        |
 
-| `NVIDIA_API_KEY`       | *(none)*                | NVIDIA NIM key. Unset means AI is off.                 |
+| `XAI_API_KEY`          | *(none)*                | xAI (Grok) key; `GROK_AI_API_KEY` is an alias          |
+| `XAI_BASE_URL`         | `https://api.x.ai/v1`   | `https://` only (`http://localhost` allowed)           |
+| `XAI_MODEL`            | `grok-4.7`              | Default Grok model id                                  |
+| `NVIDIA_API_KEY`       | *(none)*                | NVIDIA NIM key. With no provider key, AI is off.       |
 | `NVIDIA_BASE_URL`      | `https://integrate.api.nvidia.com/v1` | `https://` only (`http://localhost` allowed) |
 | `NVIDIA_MODEL`         | `nvidia/nemotron-3.5-lightning-30b-a3b` | Default chat model id                            |
 | `NVIDIA_TIMEOUT_MS`    | `30000`                 | Deadline per AI call, retries included (max 60000)     |
 | `NVIDIA_MAX_RETRIES`   | `1`                     | Retries on 429, 5xx and network errors (max 3)         |
-| `NVIDIA_MAX_TOKENS`    | `1024`                  | Cap on generated tokens per call                       |
+| `NVIDIA_MAX_TOKENS`    | `1024`                  | Cap on generated tokens per plain chat call            |
+| `AI_PROVIDER`          | xai if keyed, else nvidia | Provider that answers first                         |
+| `AI_FALLBACK_PROVIDER` | the other keyed provider | Takes over on failure; `none` turns it off           |
+| `AI_CHAT_MODEL` / `AI_SQL_MODEL` / `AI_ANSWER_MODEL` | provider default | Per-step models on the main provider |
+| `AI_FALLBACK_MODEL`    | fallback's default      | Model used on the fallback provider                    |
+| `AI_SQL_MAX_TOKENS`    | `4096`                  | Token budget for writing SQL                           |
+| `AI_ANSWER_MAX_TOKENS` | `1536`                  | Token budget for the written answer                    |
+| `AI_SQL_REASONING_EFFORT` | *(none)*             | Optional `reasoning_effort` for the SQL step           |
+| `AI_TIMEOUT_MS` / `AI_MAX_RETRIES` | NVIDIA_* values | Per-call deadline and retries for every provider   |
+| `AI_BREAKER_FAILURES`  | `5`                     | Failures in a row before a provider is skipped         |
+| `AI_BREAKER_COOLDOWN_MS` | `30000`               | How long a failing provider is skipped                 |
+| `DATA_QUESTION_DEADLINE_MS` | `90000`            | Deadline for a whole data question (10000 to 110000)   |
+| `DATA_QUESTION_MAX_CONCURRENT` | `2`             | Data questions one user may run at once                |
 | `AI_RATE_LIMIT_WINDOW_MS` | `60000`              | Window for the AI call limit                           |
 | `AI_RATE_LIMIT_MAX`    | `10`                    | AI calls per IP per window                             |
 | `AI_CHAT_RATE_LIMIT_WINDOW_MS` | `60000`         | Window for the chat limit                              |
@@ -404,7 +456,7 @@ backend/src
 ├── config.ts           # Env parsing and validation (zod)
 ├── logger.ts           # pino logger with credential redaction
 ├── db/pool.ts          # PostgreSQL connection pool
-├── ai/                 # AI client contract and NVIDIA NIM implementation
+├── ai/                 # AI client contract, xAI/NVIDIA clients, failover
 ├── dataSources/        # Data sources: SSRF guard, fetcher, encryption, prompt
 ├── auth/               # Password hashing, session tokens, queries, middleware
 ├── cli/create-user.ts  # Create a user or reset a password

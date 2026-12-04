@@ -68,10 +68,12 @@ export function aiRouter(
 
   /** Configuration status. Makes no upstream call. */
   router.get('/status', (_req, res) => {
+    const info = aiClient?.describe?.();
     res.json({
       configured: aiClient !== undefined,
-      provider: 'nvidia',
+      provider: info?.provider ?? aiClient?.provider ?? config.ai.primary ?? 'none',
       model: aiClient?.defaultModel ?? config.ai.model,
+      fallback: info?.fallback ?? null,
     });
   });
 
@@ -81,7 +83,7 @@ export function aiRouter(
     aiLimiter,
     asyncHandler(async (req, res) => {
       if (!aiClient) {
-        sendAiError(res, new AiError('not_configured', 'NVIDIA_API_KEY is not set'));
+        sendAiError(res, new AiError('not_configured', 'No AI provider key is set'));
         return;
       }
       const started = Date.now();
@@ -121,6 +123,9 @@ export function aiRouter(
     message: { error: 'You are sending messages too quickly. Wait a moment and try again.' },
   });
 
+  /** Data questions in flight per user (per process). */
+  const runningQuestions = new Map<string, number>();
+
   /**
    * One assistant turn. The browser keeps the conversation and sends the
    * recent history each time; nothing is stored on the server.
@@ -135,7 +140,7 @@ export function aiRouter(
         return;
       }
       if (!aiClient) {
-        sendAiError(res, new AiError('not_configured', 'NVIDIA_API_KEY is not set'));
+        sendAiError(res, new AiError('not_configured', 'No AI provider key is set'));
         return;
       }
       const started = Date.now();
@@ -147,8 +152,23 @@ export function aiRouter(
           res.status(404).json({ error: 'Data source not found' });
           return;
         }
+        // Each user may have only a few data questions running at once, and
+        // every step of a question shares one deadline.
+        const userId = req.user!.id;
+        const running = runningQuestions.get(userId) ?? 0;
+        if (running >= config.ai.maxConcurrentQuestions) {
+          res.status(429).json({ error: 'You already have a question running. Wait for its answer, then ask again.' });
+          return;
+        }
+        runningQuestions.set(userId, running + 1);
+        const deadline = AbortSignal.timeout(config.ai.questionDeadlineMs);
+        const questionSignal = AbortSignal.any([signal, deadline]);
+        const tooSlow = () => {
+          req.log.warn({ dataSourceId, latencyMs: Date.now() - started }, 'Data question deadline reached');
+          res.status(504).json({ error: 'That question took too long to answer. Try again, or ask something simpler.' });
+        };
         try {
-          const answer = await askData(req.user!.id, dataSourceId.toLowerCase(), parsed.data, aiClient, signal);
+          const answer = await askData(userId, dataSourceId.toLowerCase(), parsed.data, aiClient, questionSignal);
           if (!answer) {
             res.status(404).json({ error: 'Data source not found' });
             return;
@@ -184,6 +204,10 @@ export function aiRouter(
             },
           });
         } catch (err) {
+          if (deadline.aborted && !signal.aborted && (err instanceof AiError || err instanceof DataFetchError)) {
+            tooSlow();
+            return;
+          }
           if (err instanceof AiError) {
             sendAiError(res, err);
             return;
@@ -195,6 +219,10 @@ export function aiRouter(
             return;
           }
           throw err;
+        } finally {
+          const left = (runningQuestions.get(userId) ?? 1) - 1;
+          if (left > 0) runningQuestions.set(userId, left);
+          else runningQuestions.delete(userId);
         }
         return;
       }

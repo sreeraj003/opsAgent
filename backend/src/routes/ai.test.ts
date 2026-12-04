@@ -23,7 +23,12 @@ function fakeClient(chat: AiClient['chat']): AiClient {
 
 // Mounts the router behind a stand-in for the session middleware, so these
 // tests need no database. requireAuth itself is still exercised.
-function makeApp(aiClient: AiClient | undefined, signedIn = true, askData?: DataQuestionHandler) {
+function makeApp(
+  aiClient: AiClient | undefined,
+  signedIn = true,
+  askData?: DataQuestionHandler,
+  appConfig: typeof config = config,
+) {
   const app = express();
   app.use(express.json());
   app.use(pinoHttp({ logger: pino({ level: 'silent' }) }));
@@ -32,7 +37,7 @@ function makeApp(aiClient: AiClient | undefined, signedIn = true, askData?: Data
     if (signedIn) req.user = { id: userId, email: 'a@example.com' };
     next();
   });
-  app.use('/api/ai', aiRouter(aiClient, config, askData));
+  app.use('/api/ai', aiRouter(aiClient, appConfig, askData));
   app.use(errorHandler);
   return app;
 }
@@ -54,7 +59,7 @@ describe('AI routes', () => {
     const res = await request(makeApp(client)).get('/api/ai/status');
     expect(res.status).toBe(200);
     expect(res.headers['cache-control']).toBe('no-store');
-    expect(res.body).toEqual({ configured: true, provider: 'nvidia', model: 'test/model' });
+    expect(res.body).toEqual({ configured: true, provider: 'nvidia', model: 'test/model', fallback: null });
     expect(client.chat).not.toHaveBeenCalled();
   });
 
@@ -285,6 +290,52 @@ describe('POST /api/ai/chat', () => {
         .set('x-test-user', 'user-dsrc-4')
         .send(body);
       expect(res.status).toBe(504);
+    });
+
+    it('limits how many questions one user can run at once', async () => {
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const askData = vi.fn<DataQuestionHandler>(async () => {
+        await gate;
+        return {
+          sourceName: 'Shop',
+          reply: 'done',
+          status: 'answered',
+          sql: null,
+          tablesUsed: [],
+          result: null,
+          exec: null,
+          aiCalls: 1,
+        };
+      });
+      const app = makeApp(client(), true, askData, { ...config, ai: { ...config.ai, maxConcurrentQuestions: 1 } });
+      const first = request(app).post('/api/ai/chat').set('x-test-user', 'user-busy').send(body).then((r) => r);
+      await vi.waitFor(() => expect(askData).toHaveBeenCalledTimes(1));
+      const second = await request(app).post('/api/ai/chat').set('x-test-user', 'user-busy').send(body);
+      expect(second.status).toBe(429);
+      // Another user is not blocked by the first user's question.
+      const other = request(app).post('/api/ai/chat').set('x-test-user', 'user-other').send(body).then((r) => r);
+      await vi.waitFor(() => expect(askData).toHaveBeenCalledTimes(2));
+      release();
+      expect((await first).status).toBe(200);
+      expect((await other).status).toBe(200);
+      // The slot is freed once the answer is sent.
+      expect((await request(app).post('/api/ai/chat').set('x-test-user', 'user-busy').send(body)).status).toBe(200);
+    });
+
+    it('answers 504 when the whole question passes its deadline', async () => {
+      const askData = vi.fn<DataQuestionHandler>(
+        (_user, _id, _req, _ai, signal) =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new AiError('aborted', 'stopped')));
+          }),
+      );
+      const app = makeApp(client(), true, askData, { ...config, ai: { ...config.ai, questionDeadlineMs: 50 } });
+      const res = await request(app).post('/api/ai/chat').set('x-test-user', 'user-slow').send(body);
+      expect(res.status).toBe(504);
+      expect(res.body.error).toMatch(/took too long/);
     });
 
     it('rejects a malformed data source id', async () => {

@@ -1,4 +1,4 @@
-import type { AiClient, ChatMessage } from '../ai/client.js';
+import type { AiClient, ChatMessage, ChatOptions } from '../ai/client.js';
 import type { ChatRequest } from '../ai/chat.js';
 import { snapshotData } from './context.js';
 import type { Connection, ExecStats, QueryExecutor, QueryResult } from './executor.js';
@@ -61,6 +61,8 @@ export type PipelineInput = {
   systemPrompt: string;
   maxPromptChars: number;
   maxAnswerTokens?: number;
+  /** Token budgets and reasoning control per step (defaults below). */
+  budgets?: { sqlMaxTokens: number; answerMaxTokens: number; sqlReasoningEffort?: string };
   signal: AbortSignal;
 };
 
@@ -107,8 +109,23 @@ export function extractJson(content: string): Record<string, unknown> | undefine
   }
 }
 
-// Room for the query JSON; reasoning models use part of it for thinking.
-const SQL_MAX_TOKENS = 1_500;
+// Defaults when the caller passes no budgets. Reasoning models think inside
+// this budget, so the SQL step gets room; the written answer is short.
+const DEFAULT_BUDGETS = { sqlMaxTokens: 4_096, answerMaxTokens: 1_536 };
+
+/** Structured output for the SQL step, where the provider supports it. */
+const SQL_DRAFT_SCHEMA = {
+  name: 'sql_draft',
+  schema: {
+    type: 'object',
+    properties: {
+      sql: { type: ['string', 'null'], description: 'One read-only SELECT, or null when no table holds the data' },
+      explanation: { type: 'string', description: 'The interpretation chosen, in one short sentence' },
+    },
+    required: ['sql', 'explanation'],
+    additionalProperties: false,
+  },
+};
 
 function lastQuestion(request: ChatRequest): string {
   return request.messages.at(-1)!.content;
@@ -156,7 +173,7 @@ async function pickTables(input: PipelineInput, enabled: StoredTable[]): Promise
       },
       ...history(input.request),
     ],
-    { temperature: 0, maxTokens: 300, signal: input.signal },
+    { purpose: 'sql', temperature: 0, maxTokens: 1_024, signal: input.signal },
   );
   const names = extractJson(result.content)?.tables;
   const picked = Array.isArray(names)
@@ -238,11 +255,17 @@ function previewRows(rows: Record<string, unknown>[]): Record<string, unknown>[]
 async function completeChat(
   ai: AiClient,
   messages: ChatMessage[],
-  options: { temperature: number; maxTokens?: number; signal: AbortSignal },
+  options: ChatOptions & { signal: AbortSignal },
 ): Promise<{ content: string; calls: number; incomplete: boolean }> {
   let budget = options.maxTokens;
   for (let call = 1; ; call++) {
-    const reply = await ai.chat(messages, { ...options, ...(budget ? { maxTokens: budget } : {}) });
+    // The retry goes to the fallback provider when there is one: an empty or
+    // cut-off reply usually means the main model is struggling right now.
+    const reply = await ai.chat(messages, {
+      ...options,
+      ...(budget ? { maxTokens: budget } : {}),
+      ...(call > 1 ? { preferFallback: true } : {}),
+    });
     const content = reply.content.trim();
     const incomplete = !content || reply.finishReason === 'length';
     if (!incomplete || call === 2) return { content, calls: call, incomplete };
@@ -251,6 +274,7 @@ async function completeChat(
 }
 
 export async function answerFromData(input: PipelineInput): Promise<DataAnswer> {
+  const budgets = { ...DEFAULT_BUDGETS, ...input.budgets };
   const enabled = input.source.tables.filter((t) => t.enabled);
   const base = { tablesUsed: [] as string[], result: null, exec: null, sql: null };
   if (enabled.length === 0) {
@@ -276,10 +300,19 @@ export async function answerFromData(input: PipelineInput): Promise<DataAnswer> 
     attempts: number,
   ): Promise<{ approved: { sql: string; tables: string[] }; explanation: string } | { done: DataAnswer }> => {
     for (let attempt = 0; attempt < attempts; attempt++) {
-      const reply = await completeChat(input.ai, messages, { temperature: 0, maxTokens: SQL_MAX_TOKENS, signal: input.signal });
+      const reply = await completeChat(input.ai, messages, {
+        purpose: 'sql',
+        temperature: 0,
+        maxTokens: budgets.sqlMaxTokens,
+        jsonSchema: SQL_DRAFT_SCHEMA,
+        ...(budgets.sqlReasoningEffort ? { reasoningEffort: budgets.sqlReasoningEffort } : {}),
+        signal: input.signal,
+      });
       aiCalls += reply.calls;
-      const draft = readDraft(reply.content);
-      if (!draft.sql && !draft.explanation && reply.incomplete) {
+      // A reply cut off at the token limit is never parsed: partial SQL must
+      // not reach the guard, let alone the company's API.
+      const draft = reply.incomplete ? { sql: null, explanation: '', raw: reply.content } : readDraft(reply.content);
+      if (reply.incomplete) {
         return {
           done: {
             ...base,
@@ -411,8 +444,9 @@ export async function answerFromData(input: PipelineInput): Promise<DataAnswer> 
     `<results format="json">\n${fence(snapshot.text)}\n</results>`,
   ].join('\n');
   const answer = await completeChat(input.ai, [{ role: 'system', content: answerSystem }, ...history(input.request)], {
+    purpose: 'answer',
     temperature: 0.2,
-    ...(input.maxAnswerTokens ? { maxTokens: input.maxAnswerTokens } : {}),
+    maxTokens: Math.min(input.maxAnswerTokens ?? budgets.answerMaxTokens, budgets.answerMaxTokens),
     signal: input.signal,
   });
   aiCalls += answer.calls;
