@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { CHAT_LIMITS, fetchAiStatus, type AiStatus, type ChatMode } from '../api/ai'
 import { ApiError } from '../api/client'
+import type { DataSource, } from '../api/dataSources'
 import { useSpeechRecognition } from '../voice/speechRecognition'
 import { useSpeechSynthesis } from '../voice/speechSynthesis'
 import { useChat } from './useChat'
@@ -37,8 +38,20 @@ function useAiStatus() {
   return { state, retry }
 }
 
-function ChatPanel() {
+type Props = {
+  /** The user's data sources, offered under "Answer from". */
+  dataSources?: readonly DataSource[]
+  onManageDataSources?: () => void
+}
+
+const NO_SOURCE = ''
+
+function ChatPanel({ dataSources = [], onManageDataSources }: Props) {
   const { state: statusState, retry: retryStatus } = useAiStatus()
+  const [sourceChoice, setSourceChoice] = useState(NO_SOURCE)
+  // A deleted source falls back to the general assistant.
+  const dataSourceId = dataSources.some((s) => s.id === sourceChoice) ? sourceChoice : undefined
+  const sourceSelectId = useId()
   const chat = useChat()
   const synthesis = useSpeechSynthesis()
   const [draft, setDraft] = useState('')
@@ -58,9 +71,9 @@ function ChatPanel() {
 
   const sendVoice = useCallback(
     (text: string) => {
-      void chat.send(text, 'voice').then(replyAloud)
+      void chat.send(text, 'voice', dataSourceId).then(replyAloud)
     },
-    [chat, replyAloud],
+    [chat, replyAloud, dataSourceId],
   )
 
   const recognition = useSpeechRecognition({ onFinalTranscript: sendVoice })
@@ -91,7 +104,7 @@ function ChatPanel() {
     const text = draft.trim()
     if (!text || chat.pending || !configured) return
     setDraft('')
-    void chat.send(text, 'text')
+    void chat.send(text, 'text', dataSourceId)
   }
 
   function handleTextKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -185,6 +198,35 @@ function ChatPanel() {
         </button>
       </div>
 
+      {(dataSources.length > 0 || onManageDataSources) && (
+        <div className="source-picker">
+          <label htmlFor={sourceSelectId}>Answer from</label>
+          {dataSources.length > 0 ? (
+            <select
+              id={sourceSelectId}
+              value={dataSourceId ?? NO_SOURCE}
+              onChange={(e) => setSourceChoice(e.target.value)}
+            >
+              <option value={NO_SOURCE}>General assistant (no data source)</option>
+              {dataSources.map((source) => (
+                <option key={source.id} value={source.id}>
+                  {source.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="source-picker-empty" id={sourceSelectId}>
+              General assistant. No data sources yet.
+            </span>
+          )}
+          {onManageDataSources && (
+            <button type="button" className="button-small button-ghost" onClick={onManageDataSources}>
+              {dataSources.length > 0 ? 'Manage' : 'Connect a table'}
+            </button>
+          )}
+        </div>
+      )}
+
       {statusState.kind === 'loading' && (
         <p role="status" className="chat-banner">
           Connecting to the AI service…
@@ -221,9 +263,11 @@ function ChatPanel() {
       >
         {chat.messages.length === 0 && !chat.pending && (
           <p className="chat-empty">
-            {mode === 'voice'
-              ? 'Ask me anything out loud. Your words and my replies appear here.'
-              : 'Type a message to start the conversation.'}
+            {dataSourceId
+              ? `Ask a question about ${dataSources.find((d) => d.id === dataSourceId)?.name ?? 'your data'}. I fetch the latest rows each time you ask.`
+              : mode === 'voice'
+                ? 'Ask me anything out loud. Your words and my replies appear here.'
+                : 'Type a message to start the conversation.'}
           </p>
         )}
         {chat.messages.map((message) => (
@@ -232,6 +276,15 @@ function ChatPanel() {
               {message.role === 'user' ? 'You said:' : 'Assistant said:'}
             </span>
             <p>{message.content}</p>
+            {message.dataSource && (
+              <p className="chat-source-note">
+                From {message.dataSource.name}
+                {message.dataSource.totalRows !== null &&
+                  (message.dataSource.truncated
+                    ? `, first ${message.dataSource.includedRows} of ${message.dataSource.totalRows} rows`
+                    : `, ${message.dataSource.totalRows} rows`)}
+              </p>
+            )}
           </div>
         ))}
         {chat.pending && (
@@ -252,7 +305,7 @@ function ChatPanel() {
           <button
             type="button"
             onClick={() => {
-              void chat.retry(mode).then((reply) => {
+              void chat.retry(mode, dataSourceId).then((reply) => {
                 if (mode === 'voice') replyAloud(reply)
               })
             }}

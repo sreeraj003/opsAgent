@@ -13,9 +13,18 @@ export type ChatTurn = {
   content: string
 }
 
+export type DataSourceUsage = {
+  name: string
+  totalRows: number | null
+  includedRows: number | null
+  truncated: boolean
+}
+
 export type ChatReply = {
   reply: string
   model: string
+  /** Present when the answer was grounded in a data source. */
+  dataSource?: DataSourceUsage
 }
 
 /** Must match the backend's CHAT_LIMITS (backend/src/ai/chat.ts). */
@@ -25,8 +34,9 @@ export const CHAT_LIMITS = {
   maxTotalChars: 16_000,
 } as const
 
-// The backend's own deadline is 20 s including retries; allow for the proxy.
-const CHAT_TIMEOUT_MS = 30_000
+// The backend allows up to 10 s for a data source fetch plus 20 s for the AI,
+// within its 30 s request timeout; allow for the proxy on top.
+const CHAT_TIMEOUT_MS = 35_000
 
 export function fetchAiStatus(signal?: AbortSignal): Promise<AiStatus> {
   return requestJson<AiStatus>('/api/ai/status', { signal })
@@ -57,6 +67,11 @@ function chatErrorMessage(err: ApiError): string {
       return 'That message could not be sent. Try something shorter.'
     case 401:
       return 'Your session has ended. Reload the page and sign in again.'
+    case 404:
+      return 'That data source no longer exists. Pick another one in "Answer from".'
+    case 424:
+      // The backend explains what went wrong with the user's own endpoint.
+      return err.serverMessage ?? 'Could not load the data source.'
     case 429:
       return 'You are sending messages too quickly. Wait a moment and try again.'
     case 503:
@@ -75,16 +90,19 @@ export async function sendChat(
   turns: readonly ChatTurn[],
   mode: ChatMode,
   signal?: AbortSignal,
+  dataSourceId?: string,
 ): Promise<ChatReply> {
   try {
     return await requestJson<ChatReply>('/api/ai/chat', {
       method: 'POST',
-      body: { messages: trimHistory(turns), mode },
+      body: { messages: trimHistory(turns), mode, ...(dataSourceId ? { dataSourceId } : {}) },
       signal,
       timeoutMs: CHAT_TIMEOUT_MS,
     })
   } catch (err) {
-    if (err instanceof ApiError) throw new ApiError(chatErrorMessage(err), err.status)
+    if (err instanceof ApiError) {
+      throw new ApiError(chatErrorMessage(err), err.status, err.serverMessage)
+    }
     throw err
   }
 }

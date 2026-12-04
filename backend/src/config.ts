@@ -113,7 +113,45 @@ const envSchema = z.object({
   // Chat turns per signed-in user per window (POST /api/ai/chat).
   AI_CHAT_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   AI_CHAT_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(20),
+  // --- Data sources (Settings > Data sources) ---
+  // 32 random bytes, base64 (`openssl rand -base64 32`). Encrypts stored auth
+  // header values. Without it, data sources can only be saved without auth.
+  DATA_SOURCE_ENCRYPTION_KEY: z
+    .string()
+    .trim()
+    .optional()
+    .transform((value) => (value ? value : undefined))
+    .pipe(
+      z
+        .string()
+        .refine((value) => decodeKey(value) !== undefined, {
+          message: 'DATA_SOURCE_ENCRYPTION_KEY must be 32 bytes, base64-encoded',
+        })
+        .optional(),
+    ),
+  // SSRF guard: endpoints on loopback, private, link-local and other
+  // non-public addresses are refused unless this is true. Development only.
+  DATA_SOURCE_ALLOW_PRIVATE_HOSTS: booleanString.default(false),
+  // Kept low so a data fetch plus the AI call fit in the 30s request timeout.
+  DATA_SOURCE_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(10_000).default(8_000),
+  DATA_SOURCE_MAX_RESPONSE_BYTES: z.coerce
+    .number()
+    .int()
+    .min(1_024)
+    .max(10_000_000)
+    .default(2_000_000),
+  // How much of the fetched data (as JSON text) is put in front of the AI.
+  DATA_SOURCE_MAX_PROMPT_CHARS: z.coerce.number().int().min(1_000).max(200_000).default(60_000),
+  DATA_SOURCE_TEST_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
+  DATA_SOURCE_TEST_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(10),
 });
+
+/** Decodes a base64 AES-256 key; undefined unless it is exactly 32 bytes. */
+function decodeKey(value: string): Buffer | undefined {
+  if (!/^[A-Za-z0-9+/]{43}=?$/.test(value)) return undefined;
+  const key = Buffer.from(value, 'base64');
+  return key.length === 32 ? key : undefined;
+}
 
 export type Config = {
   nodeEnv: 'development' | 'test' | 'production';
@@ -133,6 +171,17 @@ export type Config = {
   };
   loginRateLimit: { windowMs: number; max: number };
   ai: AiConfig;
+  dataSources: DataSourceConfig;
+};
+
+export type DataSourceConfig = {
+  /** AES-256-GCM key for stored auth headers; undefined disables them. */
+  encryptionKey: Buffer | undefined;
+  allowPrivateHosts: boolean;
+  timeoutMs: number;
+  maxResponseBytes: number;
+  maxPromptChars: number;
+  testRateLimit: { windowMs: number; max: number };
 };
 
 export type AiConfig = {
@@ -189,6 +238,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       maxTokens: e.NVIDIA_MAX_TOKENS,
       rateLimit: { windowMs: e.AI_RATE_LIMIT_WINDOW_MS, max: e.AI_RATE_LIMIT_MAX },
       chatRateLimit: { windowMs: e.AI_CHAT_RATE_LIMIT_WINDOW_MS, max: e.AI_CHAT_RATE_LIMIT_MAX },
+    },
+    dataSources: {
+      encryptionKey: e.DATA_SOURCE_ENCRYPTION_KEY
+        ? decodeKey(e.DATA_SOURCE_ENCRYPTION_KEY)
+        : undefined,
+      allowPrivateHosts: e.DATA_SOURCE_ALLOW_PRIVATE_HOSTS,
+      timeoutMs: e.DATA_SOURCE_TIMEOUT_MS,
+      maxResponseBytes: e.DATA_SOURCE_MAX_RESPONSE_BYTES,
+      maxPromptChars: e.DATA_SOURCE_MAX_PROMPT_CHARS,
+      testRateLimit: {
+        windowMs: e.DATA_SOURCE_TEST_RATE_LIMIT_WINDOW_MS,
+        max: e.DATA_SOURCE_TEST_RATE_LIMIT_MAX,
+      },
     },
   };
 }
