@@ -104,8 +104,10 @@ const envSchema = z.object({
     .string()
     .regex(/^[A-Za-z0-9._/:-]{1,128}$/, 'NVIDIA_MODEL must be a model id like nvidia/nemotron-3.5-lightning-30b-a3b')
     .default('nvidia/nemotron-3.5-lightning-30b-a3b'),
-  // Kept below the server's 30s request timeout.
-  NVIDIA_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(25_000).default(20_000),
+  // Large models can take 20 s or more on a long schema prompt. A data
+  // question makes several calls, so keep this well under the browser's
+  // 100 s and nginx's 120 s limits.
+  NVIDIA_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(60_000).default(30_000),
   NVIDIA_MAX_RETRIES: z.coerce.number().int().min(0).max(3).default(1),
   NVIDIA_MAX_TOKENS: z.coerce.number().int().min(1).max(32_768).default(1024),
   AI_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),

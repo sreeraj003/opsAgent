@@ -197,17 +197,20 @@ function sqlPrompt(input: PipelineInput, tables: StoredTable[]): string {
 
 type Draft = { sql: string | null; explanation: string; raw: string };
 
-function readDraft(content: string): Draft {
+export function readDraft(content: string): Draft {
   const json = extractJson(content);
-  if (json) {
+  if (json && ('sql' in json || 'explanation' in json)) {
     const sql = typeof json.sql === 'string' && json.sql.trim() ? json.sql.trim() : null;
     const explanation = typeof json.explanation === 'string' ? json.explanation.trim() : '';
     return { sql, explanation, raw: content };
   }
-  // Some models answer with a bare code block.
+  // Some models answer with a code block or prose around the query. Whatever
+  // is found still has to pass the guard.
   const block = /```(?:sql)?\s*([\s\S]*?)```/i.exec(content);
-  const sql = (block?.[1] ?? content).trim();
-  return { sql: /^\s*(with|select)\b/i.test(sql) ? sql : null, explanation: '', raw: content };
+  const candidate = (block?.[1] ?? content).trim();
+  // Only something shaped like a query: WITH x AS ( ... or SELECT ... FROM.
+  const start = candidate.search(/\bwith\s+\w+\s+as\s*\(|\bselect\b(?=[\s\S]*\bfrom\b)/i);
+  return { sql: start >= 0 ? candidate.slice(start).trim() : null, explanation: '', raw: content };
 }
 
 function previewRows(rows: Record<string, unknown>[]): Record<string, unknown>[] {
