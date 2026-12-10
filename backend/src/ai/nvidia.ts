@@ -252,9 +252,10 @@ export class OpenAiCompatibleClient implements AiClient {
       }
 
       if (response.ok) {
-        return streaming && onDelta
+        const result = await (streaming && onDelta
           ? this.parseStream(response, signal, deadline, stall, onDelta)
-          : this.parse(response, signal, deadline);
+          : this.parse(response, signal, deadline));
+        return { ...result, attempts: attempt + 1 };
       }
 
       stall.clear();

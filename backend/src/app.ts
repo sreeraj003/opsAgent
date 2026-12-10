@@ -14,6 +14,8 @@ import { errorHandler, notFound } from './middleware/errors.js';
 import { requireTrustedOrigin } from './middleware/originCheck.js';
 import { createDataQuestionHandler } from './dataSources/ask.js';
 import { QueryExecutor } from './dataSources/executor.js';
+import { Metrics, observeAiClient } from './observability/metrics.js';
+import { adminRouter } from './routes/admin.js';
 import { aiRouter } from './routes/ai.js';
 import { authRouter } from './routes/auth.js';
 import { dataSourcesRouter } from './routes/dataSources.js';
@@ -83,7 +85,17 @@ export function createApp(
   api.use('/auth', authRouter(pool, config));
   // One executor per app: it owns the result cache and per-source rate limits.
   const executor = new QueryExecutor(config.dataSources);
-  api.use('/ai', aiRouter(aiClient, config, createDataQuestionHandler(pool, config.dataSources, executor, config.ai, logger)));
+  // Every AI call is logged and counted (never its content).
+  const metrics = new Metrics(logger);
+  const observedAi = aiClient ? observeAiClient(aiClient, logger, metrics) : undefined;
+  api.use(
+    '/ai',
+    aiRouter(observedAi, config, createDataQuestionHandler(pool, config.dataSources, executor, config.ai, logger), {
+      metrics,
+      pool,
+    }),
+  );
+  api.use('/admin', adminRouter(config, metrics));
   api.use('/data-sources', dataSourcesRouter(pool, config, executor));
   app.use('/api', api);
 

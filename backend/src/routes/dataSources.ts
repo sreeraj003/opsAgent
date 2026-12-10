@@ -6,6 +6,7 @@ import type { Config } from '../config.js';
 import type { QueryExecutor } from '../dataSources/executor.js';
 import { DataFetchError } from '../dataSources/fetcher.js';
 import { deleteExample, listExamples, setExampleVerified } from '../dataSources/examples.js';
+import { listFeedback } from '../dataSources/feedback.js';
 import { SchemaParseError, parseSchemaText } from '../dataSources/schemaParser.js';
 import {
   InputError,
@@ -239,6 +240,21 @@ export function dataSourcesRouter(pool: Pool, config: Config, executor: QueryExe
         return;
       }
       res.json({ examples });
+    }),
+  );
+
+  /** The source's regression set: rated answers, newest first. */
+  router.get(
+    '/:id/feedback',
+    asyncHandler(async (req, res) => {
+      const id = sourceId(req, res);
+      if (!id) return;
+      const feedback = await listFeedback(pool, req.user!.id, id);
+      if (!feedback) {
+        res.status(404).json({ error: 'Data source not found' });
+        return;
+      }
+      res.json({ feedback });
     }),
   );
 

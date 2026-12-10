@@ -118,11 +118,13 @@ export class ResilientAiClient implements AiClient {
       : undefined;
 
     let lastError: unknown;
+    let tried = 0;
     for (const lane of lanes) {
       if (!lane.breaker.allow()) {
         lastError = new AiError('unavailable', `${lane.client.provider} is failing; skipped for a short while`);
         continue;
       }
+      tried++;
       const isPrimary = lane === this.primary;
       const model = rest.model ?? (isPrimary ? this.options.models?.[purpose] : this.options.fallbackModel);
       try {
@@ -133,7 +135,7 @@ export class ResilientAiClient implements AiClient {
           ...(onDelta ? { onDelta } : {}),
         });
         lane.breaker.success();
-        return result;
+        return { ...result, providersTried: tried };
       } catch (err) {
         if (!(err instanceof AiError)) throw err;
         if (err.kind === 'aborted') throw err;

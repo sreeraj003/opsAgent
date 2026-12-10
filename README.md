@@ -78,6 +78,7 @@ The backend also has:
 | `npm run db:rollback`                | Undo the most recent migration                 |
 | `npm run db:migration:new -- <name>` | Create a new SQL migration file                |
 | `npm run user:create -- --email <e>` | Create a user (prompts for the password)       |
+| `npm run regression -- --email <e> --source <id>` | Replay rated questions of a source |
 
 The backend's auth tests run against a real database when `TEST_DATABASE_URL`
 is set and are skipped otherwise. Point it at a throwaway database, because
@@ -205,6 +206,41 @@ never sees text twice. In voice mode the browser starts reading the answer
 aloud as soon as the first sentence is complete. Clients that only accept
 JSON get the same reply as before. nginx is told not to buffer the stream
 (`X-Accel-Buffering: no`).
+
+### Monitoring AI quality
+
+- **Per-call logs**: every AI call is logged as `AI call` (or `AI call
+  failed`) with provider, model, step (`chat`, `sql`, `answer`), latency,
+  prompt and completion tokens, finish reason, HTTP attempts, providers
+  tried and the failure kind. Messages, SQL and rows are never logged.
+- **Metrics**: `GET /api/admin/metrics` reports, over the last 500 questions
+  and AI calls since the server started: answer rate, blocked rate (refused
+  by the SQL guard), no-query and failure rates, median and 95th-percentile
+  time per question and per step, AI calls per question, cut-off and error
+  rates, failovers, tokens, cache/template use and ratings. In-memory, per
+  process; it resets on restart.
+- **Alerts**: answer rate under 70% or 95th percentile over 30 s (after 10
+  questions), or more than 10% cut-off or 20% failing AI calls (after 10
+  calls). They show in the metrics view and are logged once when they start
+  (`AI quality alert raised`) and when they clear.
+- **Metrics view**: signed-in users whose email is in `ADMIN_EMAILS` get a
+  **Metrics** tab in the web app; everyone else gets 403 from the endpoint.
+- **Ratings and regression set**: 👍/👎 under a data answer stores the
+  question, its SQL and the rating for that source (table
+  `data_question_feedback`, removed with the source or the user;
+  `GET /api/data-sources/:id/feedback` lists them). Replay them after
+  changing the model, prompt or schema:
+
+  ```sh
+  docker compose exec backend node dist/cli/regression.js --email you@example.com --source <data source id>
+  # or, for local dev:
+  npm run regression -- --email you@example.com --source <data source id>
+  ```
+
+  A 👍 question passes when the new query returns the same rows as the
+  approved one; a 👎 question passes when the new query differs from the
+  rejected one. It prints only questions and verdicts, exits 1 on a failure,
+  and calls the AI and the endpoint for every question.
 
 ### Self-hosting a NIM
 
@@ -360,6 +396,9 @@ API (all require sign-in; responses are `Cache-Control: no-store`):
 | `GET /api/data-sources/:id/examples` | Saved questions with their SQL, verified first |
 | `PATCH /api/data-sources/:id/examples/:exampleId` | `{ "verified": true \| false }` |
 | `DELETE /api/data-sources/:id/examples/:exampleId` | Remove a saved question |
+| `GET /api/data-sources/:id/feedback` | Rated answers (the source's regression set) |
+| `POST /api/ai/feedback` | `{ dataSourceId, question, sql, interpretation?, rating: "up" \| "down", comment? }` |
+| `GET /api/admin/metrics` | AI and question metrics (`ADMIN_EMAILS` only) |
 
 Safeguards:
 
@@ -476,6 +515,7 @@ All configuration comes from environment variables; see each app's
 | `AI_ANSWER_MAX_TOKENS` | `1536`                  | Token budget for the written answer                    |
 | `AI_SQL_REASONING_EFFORT` | *(none)*             | Optional `reasoning_effort` for the SQL step           |
 | `AI_TIMEOUT_MS` / `AI_MAX_RETRIES` | NVIDIA_* values | Per-call deadline and retries for every provider   |
+| `ADMIN_EMAILS`         | *(none)*                | Comma-separated emails that may open the AI metrics    |
 | `DATA_SQL_CACHE_TTL_SECONDS` | `3600`            | Reuse SQL for the same conversation and schema (0 = off) |
 | `DATA_ANSWER_CACHE_TTL_SECONDS` | `600`          | Reuse the answer for the same question and rows (0 = off) |
 | `DATA_LEARN_EXAMPLES`  | `true`                  | Save answered questions as examples; reuse verified ones |

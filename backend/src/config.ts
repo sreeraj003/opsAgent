@@ -67,6 +67,17 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   CORS_ORIGINS: originList,
+  // Signed-in users with these emails may open the AI metrics view.
+  ADMIN_EMAILS: z
+    .string()
+    .default('')
+    .transform((value) =>
+      value
+        .split(',')
+        .map((email) => email.trim().toLowerCase())
+        .filter((email) => email.length > 0),
+    )
+    .pipe(z.array(z.string().regex(/^[^\s@,]{1,64}@[^\s@,]{1,190}$/, 'ADMIN_EMAILS must be a comma-separated list of emails'))),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(100),
   BODY_LIMIT: z
@@ -346,6 +357,8 @@ export type Config = {
     cookieName: string;
   };
   loginRateLimit: { windowMs: number; max: number };
+  /** Lower-cased emails of users who may see the AI metrics. */
+  adminEmails: string[];
   ai: AiConfig;
   dataSources: DataSourceConfig;
 };
@@ -442,6 +455,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       cookieName: cookieSecure ? '__Host-opsagent_session' : 'opsagent_session',
     },
     loginRateLimit: { windowMs: e.LOGIN_RATE_LIMIT_WINDOW_MS, max: e.LOGIN_RATE_LIMIT_MAX },
+    adminEmails: e.ADMIN_EMAILS,
     ai: {
       ...aiProviders(e),
       sqlMaxTokens: e.AI_SQL_MAX_TOKENS,

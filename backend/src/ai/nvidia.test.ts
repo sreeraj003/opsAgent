@@ -51,6 +51,7 @@ describe('NvidiaClient.chat', () => {
       provider: 'nvidia',
       finishReason: 'stop',
       usage: { promptTokens: 10, completionTokens: 1, totalTokens: 11 },
+      attempts: 1,
     });
     const [url, init] = fetchFn.mock.calls[0]!;
     expect(url).toBe('https://integrate.api.nvidia.com/v1/chat/completions');

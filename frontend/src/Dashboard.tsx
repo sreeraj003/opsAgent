@@ -1,13 +1,15 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { fetchIsAdmin } from './api/admin'
 import type { User } from './api/auth'
 import { ApiError } from './api/client'
 import BrandMark from './BrandMark'
 import ChatPanel from './chat/ChatPanel'
+import MetricsPage from './MetricsPage'
 import SettingsPage from './settings/SettingsPage'
 import { useDataSources } from './settings/useDataSources'
 import { useHealth } from './useHealth'
 
-type View = 'assistant' | 'settings'
+type View = 'assistant' | 'settings' | 'metrics'
 
 type Props = {
   user: User
@@ -20,6 +22,13 @@ function Dashboard({ user, onSignOut }: Props) {
   const [signOutError, setSignOutError] = useState<string | null>(null)
   const [view, setView] = useState<View>('assistant')
   const dataSources = useDataSources()
+  // The Metrics tab is shown to administrators only (the server checks too).
+  const [isAdmin, setIsAdmin] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    fetchIsAdmin(controller.signal).then(setIsAdmin, () => setIsAdmin(false))
+    return () => controller.abort()
+  }, [])
 
   async function handleSignOut() {
     setSigningOut(true)
@@ -56,6 +65,16 @@ function Dashboard({ user, onSignOut }: Props) {
           >
             Settings
           </button>
+          {isAdmin && (
+            <button
+              type="button"
+              className="nav-tab"
+              aria-current={view === 'metrics' ? 'page' : undefined}
+              onClick={() => setView('metrics')}
+            >
+              Metrics
+            </button>
+          )}
         </nav>
         <div className="topbar-status" role="status" aria-live="polite">
           <span className="visually-hidden">Backend status: </span>
@@ -102,6 +121,11 @@ function Dashboard({ user, onSignOut }: Props) {
         {view === 'settings' && (
           <div className="view">
             <SettingsPage state={dataSources.state} reload={dataSources.reload} />
+          </div>
+        )}
+        {view === 'metrics' && isAdmin && (
+          <div className="view">
+            <MetricsPage />
           </div>
         )}
       </main>

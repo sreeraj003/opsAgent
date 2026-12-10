@@ -64,7 +64,9 @@ export function useChat() {
             id: nextId.current++,
             role: 'assistant',
             content: reply,
-            ...(dataSource && query ? { dataSource: { name: dataSource.name, query, sourceId: dataSourceId } } : {}),
+            ...(dataSource && query
+              ? { dataSource: { name: dataSource.name, query, sourceId: dataSourceId, question: history.at(-1)?.content } }
+              : {}),
           },
         ])
         return reply

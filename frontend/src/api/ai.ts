@@ -38,7 +38,13 @@ export type DataQuery = {
   exampleId?: string | null
 }
 
-export type DataSourceUsage = { name: string; query: DataQuery; sourceId?: string }
+export type DataSourceUsage = {
+  name: string
+  query: DataQuery
+  sourceId?: string
+  /** The question this answered, for feedback. */
+  question?: string
+}
 
 export type ChatReply = {
   reply: string
@@ -210,4 +216,15 @@ export async function streamChat(
     throw new ApiError('The connection dropped before the answer finished. Try again.')
   }
   throw new ApiError('The connection dropped before the answer finished. Try again.')
+}
+
+/** Thumbs up/down on a data answer; it joins the source's regression set. */
+export function sendFeedback(input: {
+  dataSourceId: string
+  question: string
+  sql: string | null
+  interpretation?: string
+  rating: 'up' | 'down'
+}): Promise<{ feedback: { id: string; rating: 'up' | 'down' } }> {
+  return requestJson('/api/ai/feedback', { method: 'POST', body: input })
 }

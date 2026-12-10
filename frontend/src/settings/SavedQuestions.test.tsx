@@ -80,4 +80,14 @@ describe('DataQueryNote', () => {
     rerender(<DataQueryNote usage={usage('verified', 'ai')} />)
     expect(screen.getByText('Used your verified query for this question.')).toBeInTheDocument()
   })
+
+  it('sends a thumbs-down rating with the question and query', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ feedback: { id: 'f', rating: 'down' } }, 201))
+    render(<DataQueryNote usage={{ ...usage('ai', 'ai'), question: 'Who sold most?' }} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Wrong answer' }))
+    expect(await screen.findByText(/Marked as a wrong answer/)).toBeInTheDocument()
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(url).toBe('/api/ai/feedback')
+    expect(JSON.parse(String(init!.body))).toEqual({ dataSourceId: SOURCE, question: 'Who sold most?', sql: 'SELECT 1', rating: 'down' })
+  })
 })

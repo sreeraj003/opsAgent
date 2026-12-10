@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { DataSourceUsage } from '../api/ai'
+import { sendFeedback, type DataSourceUsage } from '../api/ai'
 import { describeError, setQuestionVerified } from '../api/dataSources'
 import ResultTable from '../components/ResultTable'
 
@@ -14,6 +14,53 @@ function originNote(usage: DataSourceUsage): string | null {
   if (parts.length === 0) return null
   const text = parts.join('; ')
   return `${text.charAt(0).toUpperCase()}${text.slice(1)}.`
+}
+
+/** Thumbs up/down: the rated question joins the source's regression set. */
+function RateAnswer({ usage }: { usage: DataSourceUsage }) {
+  const [state, setState] = useState<
+    { kind: 'idle' | 'saving' } | { kind: 'done'; rating: 'up' | 'down' } | { kind: 'error'; message: string }
+  >({ kind: 'idle' })
+  const { sourceId, question } = usage
+  if (!sourceId || !question) return null
+  if (state.kind === 'done') {
+    return (
+      <p className="field-hint" role="status">
+        Thanks. {state.rating === 'up' ? 'Marked as a good answer.' : 'Marked as a wrong answer.'}
+      </p>
+    )
+  }
+  const rate = async (rating: 'up' | 'down') => {
+    setState({ kind: 'saving' })
+    try {
+      await sendFeedback({
+        dataSourceId: sourceId,
+        question,
+        sql: usage.query.sql,
+        ...(usage.query.interpretation ? { interpretation: usage.query.interpretation } : {}),
+        rating,
+      })
+      setState({ kind: 'done', rating })
+    } catch (err) {
+      setState({ kind: 'error', message: describeError(err, 'Could not send your rating. Try again.') })
+    }
+  }
+  return (
+    <p className="chat-rate" role="group" aria-label="Rate this answer">
+      <button type="button" className="button-small" disabled={state.kind === 'saving'} onClick={() => void rate('up')} aria-label="Good answer">
+        <span aria-hidden="true">👍</span>
+      </button>{' '}
+      <button type="button" className="button-small" disabled={state.kind === 'saving'} onClick={() => void rate('down')} aria-label="Wrong answer">
+        <span aria-hidden="true">👎</span>
+      </button>
+      {state.kind === 'error' && (
+        <span role="alert" className="form-error">
+          {' '}
+          {state.message}
+        </span>
+      )}
+    </p>
+  )
 }
 
 /** Lets the user confirm the query was right, so it is reused for the same question. */
@@ -107,6 +154,7 @@ function DataQueryNote({ usage }: { usage: DataSourceUsage }) {
         </details>
       )}
       {query.status === 'answered' && <VerifyQuery usage={usage} />}
+      {query.sql && <RateAnswer usage={usage} />}
     </div>
   )
 }

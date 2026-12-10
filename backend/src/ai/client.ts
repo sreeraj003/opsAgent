@@ -44,6 +44,10 @@ export type ChatResult = {
   provider?: string;
   finishReason: string | null;
   usage: { promptTokens: number; completionTokens: number; totalTokens: number } | null;
+  /** HTTP attempts the provider needed (1 = no retry), when known. */
+  attempts?: number;
+  /** Providers tried for this call (2 = it failed over), when known. */
+  providersTried?: number;
 };
 
 export interface AiClient {

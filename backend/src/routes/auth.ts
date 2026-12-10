@@ -108,7 +108,7 @@ export function authRouter(pool: Pool, config: Config): Router {
   );
 
   router.get('/me', requireAuth, (req, res) => {
-    res.json({ user: req.user });
+    res.json({ user: req.user, isAdmin: config.adminEmails.includes(req.user!.email.toLowerCase()) });
   });
 
   return router;

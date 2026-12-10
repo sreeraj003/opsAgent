@@ -6,6 +6,9 @@ import { requireAuth } from '../auth/session.js';
 import type { Config } from '../config.js';
 import type { DataQuestionHandler } from '../dataSources/ask.js';
 import { DataFetchError } from '../dataSources/fetcher.js';
+import { feedbackSchema, recordFeedback } from '../dataSources/feedback.js';
+import type { Pool } from '../db/pool.js';
+import type { Metrics } from '../observability/metrics.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 
 /** Fixed public messages: upstream details stay in the server log. */
@@ -119,7 +122,9 @@ export function aiRouter(
   aiClient: AiClient | undefined,
   config: Config,
   askData?: DataQuestionHandler,
+  options: { metrics?: Metrics; pool?: Pool } = {},
 ): Router {
+  const { metrics, pool } = options;
   const router = Router();
 
   router.use(requireAuth);
@@ -277,6 +282,13 @@ export function aiRouter(
             },
             'AI data question',
           );
+          metrics?.recordQuestion({
+            status: answer.status,
+            latencyMs: Date.now() - started,
+            aiCalls: answer.aiCalls,
+            queryOrigin: answer.queryOrigin,
+            answerOrigin: answer.answerOrigin,
+          });
           out.done({
             reply: answer.reply,
             model: aiClient.defaultModel,
@@ -294,6 +306,10 @@ export function aiRouter(
             },
           });
         } catch (err) {
+          if (!signal.aborted) {
+            const errorKind = deadline.aborted ? 'deadline' : err instanceof AiError || err instanceof DataFetchError ? err.kind : 'internal';
+            metrics?.recordQuestion({ status: 'error', latencyMs: Date.now() - started, aiCalls: 0, errorKind });
+          }
           if (deadline.aborted && !signal.aborted && (err instanceof AiError || err instanceof DataFetchError)) {
             tooSlow();
             return;
@@ -349,6 +365,34 @@ export function aiRouter(
         }
         throw err;
       }
+    }),
+  );
+
+  /**
+   * Thumbs up/down on a data answer. The rating, question and SQL are kept
+   * per source as its regression set (see npm run regression).
+   */
+  router.post(
+    '/feedback',
+    chatLimiter,
+    asyncHandler(async (req, res) => {
+      if (!pool) {
+        res.status(404).json({ error: 'Not found' });
+        return;
+      }
+      const parsed = feedbackSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid feedback' });
+        return;
+      }
+      const saved = await recordFeedback(pool, req.user!.id, parsed.data);
+      if (!saved) {
+        res.status(404).json({ error: 'Data source not found' });
+        return;
+      }
+      metrics?.recordFeedback(saved.rating);
+      req.log.info({ dataSourceId: parsed.data.dataSourceId, rating: saved.rating, feedbackId: saved.id }, 'Answer feedback');
+      res.status(201).json({ feedback: { id: saved.id, rating: saved.rating } });
     }),
   );
 

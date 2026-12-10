@@ -401,6 +401,39 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
     expect((await request(app).delete(`/api/data-sources/${id}/examples/${exampleId}`).set('Cookie', cookie)).status).toBe(404);
   });
 
+  it('records thumbs up/down as the source regression set, and shows metrics to admins only', async () => {
+    const app = makeApp({ ADMIN_EMAILS: 'A@example.com' });
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie);
+    const id = body.dataSource.id as string;
+    const send = (who: string, payload: object) => request(app).post('/api/ai/feedback').set('Cookie', who).send(payload);
+    const up = { dataSourceId: id, question: 'How many orders are paid?', sql: 'SELECT 1', interpretation: 'Paid orders', rating: 'up' };
+
+    expect((await send(cookie, up)).status).toBe(201);
+    expect((await send(cookie, { ...up, rating: 'down', comment: 'Wrong table' })).status).toBe(201);
+    expect((await send(cookie, { ...up, rating: 'meh' })).status).toBe(400);
+    expect((await send(cookie, { ...up, extra: 1 })).status).toBe(400);
+    expect((await send(cookie, { ...up, question: 'bad\u0007' })).status).toBe(400);
+    const other = await signIn(app, 'b@example.com');
+    expect((await send(other, up)).status).toBe(404);
+
+    const set = await request(app).get(`/api/data-sources/${id}/feedback`).set('Cookie', cookie);
+    expect(set.body.feedback.map((f: { rating: string }) => f.rating).sort()).toEqual(['down', 'up']);
+    expect((await request(app).get(`/api/data-sources/${id}/feedback`).set('Cookie', other)).status).toBe(404);
+
+    // Metrics: admin only, and only counts.
+    expect((await request(app).get('/api/auth/me').set('Cookie', cookie)).body.isAdmin).toBe(true);
+    expect((await request(app).get('/api/auth/me').set('Cookie', other)).body.isAdmin).toBe(false);
+    expect((await request(app).get('/api/admin/metrics').set('Cookie', other)).status).toBe(403);
+    sqlReplies = ['{"sql": "SELECT count(*) AS paid FROM orders"}'];
+    await ask(app, cookie, id);
+    const metrics = await request(app).get('/api/admin/metrics').set('Cookie', cookie);
+    expect(metrics.status).toBe(200);
+    expect(metrics.body.recent).toMatchObject({ questions: 1, answerRate: 1 });
+    expect(metrics.body.totals).toMatchObject({ aiCalls: 2, feedback: { up: 1, down: 1 } });
+    expect(JSON.stringify(metrics.body)).not.toMatch(/orders|paid/i);
+  });
+
   it('never sends rejected SQL to the endpoint', async () => {
     const app = makeApp();
     const cookie = await signIn(app, 'a@example.com');
