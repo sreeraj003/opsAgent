@@ -192,6 +192,10 @@ const envSchema = z.object({
   AI_MAX_RETRIES: unsetIfBlank(z.coerce.number().int().min(0).max(3).optional()),
   // Circuit breaker: after this many provider failures in a row, skip that
   // provider for the cooldown instead of making users wait.
+  // Streamed answers: give up when no text has arrived this long after the
+  // request, or when the stream goes quiet this long in the middle.
+  AI_STREAM_FIRST_TOKEN_MS: z.coerce.number().int().min(1_000).max(60_000).default(20_000),
+  AI_STREAM_IDLE_MS: z.coerce.number().int().min(1_000).max(60_000).default(15_000),
   AI_BREAKER_FAILURES: z.coerce.number().int().min(1).max(50).default(5),
   AI_BREAKER_COOLDOWN_MS: z.coerce.number().int().min(1_000).max(600_000).default(30_000),
   // A data question (all its AI and API calls) must finish within this, and
@@ -263,6 +267,8 @@ function aiProviders(e: Env): Pick<AiConfig, 'providers' | 'primary' | 'fallback
       maxRetries,
       maxTokens: e.NVIDIA_MAX_TOKENS,
       tokenParam: 'max_completion_tokens',
+      streamFirstTokenMs: e.AI_STREAM_FIRST_TOKEN_MS,
+      streamIdleMs: e.AI_STREAM_IDLE_MS,
     },
     nvidia: {
       provider: 'nvidia',
@@ -274,6 +280,8 @@ function aiProviders(e: Env): Pick<AiConfig, 'providers' | 'primary' | 'fallback
       maxRetries,
       maxTokens: e.NVIDIA_MAX_TOKENS,
       tokenParam: 'max_tokens',
+      streamFirstTokenMs: e.AI_STREAM_FIRST_TOKEN_MS,
+      streamIdleMs: e.AI_STREAM_IDLE_MS,
     },
   };
   const hasKey = (name: AiProviderName) => Boolean(providers[name].apiKey);
@@ -362,6 +370,9 @@ export type AiProviderConfig = {
   maxTokens: number;
   /** xAI deprecated max_tokens in favour of max_completion_tokens. */
   tokenParam: 'max_tokens' | 'max_completion_tokens';
+  /** Streamed calls: time allowed until the first piece arrives, and between pieces. */
+  streamFirstTokenMs?: number;
+  streamIdleMs?: number;
 };
 
 export type AiConfig = {

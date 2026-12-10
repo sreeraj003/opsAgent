@@ -29,6 +29,12 @@ export type ChatOptions = {
   preferFallback?: boolean;
   /** Lets the caller cancel, e.g. when the HTTP client disconnects. */
   signal?: AbortSignal;
+  /**
+   * Streams the reply: called with each piece of text as it arrives. Once a
+   * piece has been passed on, the call is never retried or failed over, so
+   * the caller never sees the same text twice.
+   */
+  onDelta?: (text: string) => void;
 };
 
 export type ChatResult = {

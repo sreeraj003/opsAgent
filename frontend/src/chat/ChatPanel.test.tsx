@@ -127,6 +127,68 @@ describe('ChatPanel', () => {
     expect(speechSynthesisMock.speak.mock.calls[0]![0].text).toBe('Hello! How can I help?')
   })
 
+  it('shows a streamed answer as it arrives and starts speaking before it ends', async () => {
+    enableVoice()
+    const encoder = new TextEncoder()
+    let push: (text: string) => void = () => {}
+    let close: () => void = () => {}
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        push = (text) => controller.enqueue(encoder.encode(text))
+        close = () => controller.close()
+      },
+    })
+    const event = (name: string, data: unknown) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+    const fetchMock = mockApi({
+      '/api/ai/status': configured,
+      '/api/ai/chat': () =>
+        new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+    })
+    render(<ChatPanel />)
+    const orb = await screen.findByRole('button', { name: 'Start talking' })
+    await vi.waitFor(() => expect(orb).toBeEnabled())
+    fireEvent.click(orb)
+    await act(async () => FakeRecognition.instances[0]!.say('who sold most'))
+
+    const chatCall = fetchMock.mock.calls.find(([url]) => url === '/api/ai/chat')!
+    expect((chatCall[1]!.headers as Record<string, string>).Accept).toMatch(/text\/event-stream/)
+
+    await act(async () => push(event('delta', { text: 'Asha sold the most. ' }) + event('delta', { text: 'She had' })))
+    expect(await screen.findByText(/Asha sold the most\. She had/)).toBeInTheDocument()
+    // The first sentence is read out while the rest is still being written.
+    await vi.waitFor(() => expect(speechSynthesisMock.speak).toHaveBeenCalledTimes(1))
+    expect(speechSynthesisMock.speak.mock.calls[0]![0].text).toBe('Asha sold the most.')
+
+    await act(async () => {
+      push(event('delta', { text: ' 12 orders.' }))
+      push(event('done', { reply: 'Asha sold the most. She had 12 orders.', model: 'm' }))
+      close()
+    })
+    expect(await screen.findByText('Asha sold the most. She had 12 orders.')).toBeInTheDocument()
+    await vi.waitFor(() => expect(speechSynthesisMock.speak).toHaveBeenCalledTimes(2))
+    expect(speechSynthesisMock.speak.mock.calls[1]![0].text).toBe('She had 12 orders.')
+  })
+
+  it('shows the server message when a streamed answer fails part way', async () => {
+    const encoder = new TextEncoder()
+    const text =
+      'event: delta\ndata: {"text":"Half"}\n\n' +
+      'event: error\ndata: {"status":504,"error":"That question took too long to answer."}\n\n'
+    mockApi({
+      '/api/ai/status': configured,
+      '/api/ai/chat': () =>
+        new Response(encoder.encode(text), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+    })
+    render(<ChatPanel />)
+    fireEvent.click(screen.getByRole('radio', { name: 'Text' }))
+    const box = await screen.findByRole('textbox')
+    await vi.waitFor(() => expect(box).toBeEnabled())
+    fireEvent.change(box, { target: { value: 'slow one' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(await screen.findByRole('alert')).toHaveTextContent('The AI took too long to answer. Try again.')
+    expect(screen.queryByText('Half')).not.toBeInTheDocument()
+  })
+
   it('switches to text mode, sends on Enter and does not speak', async () => {
     enableVoice()
     const fetchMock = mockApi({

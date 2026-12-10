@@ -63,6 +63,13 @@ export type PipelineInput = {
   maxAnswerTokens?: number;
   /** Token budgets and reasoning control per step (defaults below). */
   budgets?: { sqlMaxTokens: number; answerMaxTokens: number; sqlReasoningEffort?: string };
+  /**
+   * Streams the written answer (never the SQL step) as it arrives. When the
+   * answer is retried after a cut-off, onAnswerReset is called first so the
+   * caller can drop the partial text.
+   */
+  onAnswerDelta?: (text: string) => void;
+  onAnswerReset?: () => void;
   signal: AbortSignal;
 };
 
@@ -256,15 +263,28 @@ async function completeChat(
   ai: AiClient,
   messages: ChatMessage[],
   options: ChatOptions & { signal: AbortSignal },
+  onReset?: () => void,
 ): Promise<{ content: string; calls: number; incomplete: boolean }> {
   let budget = options.maxTokens;
+  let streamed = false;
+  const onDelta = options.onDelta
+    ? (text: string) => {
+        streamed = true;
+        options.onDelta!(text);
+      }
+    : undefined;
   for (let call = 1; ; call++) {
+    if (call > 1 && streamed) {
+      onReset?.();
+      streamed = false;
+    }
     // The retry goes to the fallback provider when there is one: an empty or
     // cut-off reply usually means the main model is struggling right now.
     const reply = await ai.chat(messages, {
       ...options,
       ...(budget ? { maxTokens: budget } : {}),
       ...(call > 1 ? { preferFallback: true } : {}),
+      ...(onDelta ? { onDelta } : {}),
     });
     const content = reply.content.trim();
     const incomplete = !content || reply.finishReason === 'length';
@@ -448,7 +468,8 @@ export async function answerFromData(input: PipelineInput): Promise<DataAnswer> 
     temperature: 0.2,
     maxTokens: Math.min(input.maxAnswerTokens ?? budgets.answerMaxTokens, budgets.answerMaxTokens),
     signal: input.signal,
-  });
+    ...(input.onAnswerDelta ? { onDelta: input.onAnswerDelta } : {}),
+  }, input.onAnswerReset);
   aiCalls += answer.calls;
 
   return {

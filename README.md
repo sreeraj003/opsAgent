@@ -183,6 +183,29 @@ How calls are made reliable and cheap:
   must finish within `DATA_QUESTION_DEADLINE_MS` (504 otherwise), and each
   user may run `DATA_QUESTION_MAX_CONCURRENT` questions at once (429 beyond).
 
+### Streamed answers
+
+When the browser sends `Accept: text/event-stream`, `POST /api/ai/chat`
+streams the written answer as server-sent events instead of waiting for the
+whole reply. Writing SQL is never streamed; only the final answer is.
+
+| Event   | Data                         | Meaning                                         |
+| ------- | ---------------------------- | ----------------------------------------------- |
+| `delta` | `{ "text": "..." }`          | The next piece of the answer                    |
+| `reset` | `{}`                         | Drop the text so far; the answer is being retried |
+| `done`  | the normal JSON reply        | Final reply, query details and rows             |
+| `error` | `{ "status", "error" }`      | Failed after text was sent                      |
+
+The stream only starts with the first event, so a failure before any text
+still gets a normal HTTP status. A call that sends nothing within
+`AI_STREAM_FIRST_TOKEN_MS` (20 s), or goes quiet for `AI_STREAM_IDLE_MS`
+(15 s), is stopped as a timeout. Before any text is sent it may still fail
+over to the other provider; after that it is never retried, so the user
+never sees text twice. In voice mode the browser starts reading the answer
+aloud as soon as the first sentence is complete. Clients that only accept
+JSON get the same reply as before. nginx is told not to buffer the stream
+(`X-Accel-Buffering: no`).
+
 ### Self-hosting a NIM
 
 To run the model on your own GPU instead of the hosted API, start an NVIDIA
@@ -418,6 +441,8 @@ All configuration comes from environment variables; see each app's
 | `AI_ANSWER_MAX_TOKENS` | `1536`                  | Token budget for the written answer                    |
 | `AI_SQL_REASONING_EFFORT` | *(none)*             | Optional `reasoning_effort` for the SQL step           |
 | `AI_TIMEOUT_MS` / `AI_MAX_RETRIES` | NVIDIA_* values | Per-call deadline and retries for every provider   |
+| `AI_STREAM_FIRST_TOKEN_MS` | `20000`             | Streamed call: max wait for the first piece (1000 to 60000) |
+| `AI_STREAM_IDLE_MS`    | `15000`                 | Streamed call: max quiet time between pieces (1000 to 60000) |
 | `AI_BREAKER_FAILURES`  | `5`                     | Failures in a row before a provider is skipped         |
 | `AI_BREAKER_COOLDOWN_MS` | `30000`               | How long a failing provider is skipped                 |
 | `DATA_QUESTION_DEADLINE_MS` | `90000`            | Deadline for a whole data question (10000 to 110000)   |

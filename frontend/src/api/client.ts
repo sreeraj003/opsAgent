@@ -1,4 +1,4 @@
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
+export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const DEFAULT_TIMEOUT_MS = 10_000
 
 export class ApiError extends Error {
@@ -21,7 +21,7 @@ export class ApiError extends Error {
 
 const MAX_SERVER_MESSAGE_CHARS = 300
 
-async function readServerMessage(response: Response): Promise<string | undefined> {
+export async function readServerMessage(response: Response): Promise<string | undefined> {
   const gateway = response.status >= 502 && response.status <= 504
   if (response.status < 400 || (response.status >= 500 && !gateway)) return undefined
   try {

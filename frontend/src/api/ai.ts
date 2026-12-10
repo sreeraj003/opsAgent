@@ -1,4 +1,4 @@
-import { ApiError, requestJson } from './client'
+import { API_BASE_URL, ApiError, readServerMessage, requestJson } from './client'
 
 export type AiStatus = {
   configured: boolean
@@ -100,24 +100,108 @@ function chatErrorMessage(err: ApiError): string {
   }
 }
 
-/** Sends the conversation and returns the assistant's reply. */
-export async function sendChat(
+/** Receives the answer while it is being written. */
+export type ChatStreamHandlers = {
+  /** A new piece of the answer. */
+  onDelta: (text: string) => void
+  /** The answer so far was dropped (the server is writing it again). */
+  onReset: () => void
+}
+
+/** Answers longer than this are not shown while streaming (protects memory). */
+const MAX_STREAM_CHARS = 200_000
+
+type StreamEvent = { event: string; data: unknown }
+
+/** Splits a server-sent event stream into events as chunks arrive. */
+async function* readEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<StreamEvent> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) return
+      buffer += decoder.decode(value, { stream: true })
+      let end: number
+      while ((end = buffer.indexOf('\n\n')) >= 0) {
+        const block = buffer.slice(0, end)
+        buffer = buffer.slice(end + 2)
+        let event = 'message'
+        let data = ''
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim()
+          else if (line.startsWith('data:')) data += line.slice(5).trim()
+        }
+        if (!data) continue
+        try {
+          yield { event, data: JSON.parse(data) as unknown }
+        } catch {
+          // A malformed event is skipped; the final "done" event decides.
+        }
+      }
+      if (buffer.length > MAX_STREAM_CHARS) throw new ApiError('The answer could not be read.')
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+/**
+ * Sends the conversation and streams the answer as it is written. Resolves
+ * with the final reply (the same shape as sendChat). Works with a server
+ * that answers with plain JSON, too.
+ */
+export async function streamChat(
   turns: readonly ChatTurn[],
   mode: ChatMode,
+  handlers: ChatStreamHandlers,
   signal?: AbortSignal,
   dataSourceId?: string,
 ): Promise<ChatReply> {
+  const timeout = AbortSignal.timeout(CHAT_TIMEOUT_MS)
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+  let response: Response
   try {
-    return await requestJson<ChatReply>('/api/ai/chat', {
+    response = await fetch(`${API_BASE_URL}/api/ai/chat`, {
       method: 'POST',
-      body: { messages: trimHistory(turns), mode, ...(dataSourceId ? { dataSourceId } : {}) },
-      signal,
-      timeoutMs: CHAT_TIMEOUT_MS,
+      headers: { Accept: 'text/event-stream, application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: trimHistory(turns), mode, ...(dataSourceId ? { dataSourceId } : {}) }),
+      credentials: 'include',
+      signal: combined,
     })
   } catch (err) {
-    if (err instanceof ApiError) {
-      throw new ApiError(chatErrorMessage(err), err.status, err.serverMessage)
-    }
-    throw err
+    if (signal?.aborted) throw err
+    if (timeout.aborted) throw new ApiError(chatErrorMessage(new ApiError('', 504)), 504)
+    throw new ApiError('Could not reach the server.')
   }
+  if (!response.ok) {
+    const serverMessage = await readServerMessage(response)
+    throw new ApiError(chatErrorMessage(new ApiError('', response.status, serverMessage)), response.status, serverMessage)
+  }
+  if (!(response.headers.get('content-type') ?? '').includes('text/event-stream') || !response.body) {
+    return (await response.json()) as ChatReply
+  }
+  try {
+    for await (const { event, data } of readEvents(response.body)) {
+      if (event === 'delta') {
+        const text = (data as { text?: unknown }).text
+        if (typeof text === 'string') handlers.onDelta(text)
+      } else if (event === 'reset') {
+        handlers.onReset()
+      } else if (event === 'done') {
+        return data as ChatReply
+      } else if (event === 'error') {
+        const { status, error } = data as { status?: unknown; error?: unknown }
+        const code = typeof status === 'number' ? status : 502
+        const message = typeof error === 'string' ? error.slice(0, 300) : undefined
+        throw new ApiError(chatErrorMessage(new ApiError('', code, message)), code, message)
+      }
+    }
+  } catch (err) {
+    if (err instanceof ApiError || signal?.aborted) throw err
+    if (timeout.aborted) throw new ApiError(chatErrorMessage(new ApiError('', 504)), 504)
+    throw new ApiError('The connection dropped before the answer finished. Try again.')
+  }
+  throw new ApiError('The connection dropped before the answer finished. Try again.')
 }

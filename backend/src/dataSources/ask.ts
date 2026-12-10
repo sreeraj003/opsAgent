@@ -16,7 +16,11 @@ export type DataQuestionHandler = (
   request: ChatRequest,
   ai: AiClient,
   signal: AbortSignal,
+  /** Streams the written answer as it arrives (see PipelineInput). */
+  streaming?: AnswerStream,
 ) => Promise<DataQuestion | null>;
+
+export type AnswerStream = { onDelta: (text: string) => void; onReset: () => void };
 
 // Spoken answers should stay short.
 const VOICE_MAX_TOKENS = 300;
@@ -30,7 +34,7 @@ export function createDataQuestionHandler(
   const budgets = aiConfig
     ? { sqlMaxTokens: aiConfig.sqlMaxTokens, answerMaxTokens: aiConfig.answerMaxTokens, sqlReasoningEffort: aiConfig.sqlReasoningEffort }
     : undefined;
-  return async (userId, sourceId, request, ai, signal) => {
+  return async (userId, sourceId, request, ai, signal, streaming) => {
     const record = await getDataSource(pool, userId, sourceId);
     if (!record) return null;
     const answer = await answerFromData({
@@ -43,6 +47,7 @@ export function createDataQuestionHandler(
       maxPromptChars: config.maxPromptChars,
       ...(request.mode === 'voice' ? { maxAnswerTokens: VOICE_MAX_TOKENS } : {}),
       ...(budgets ? { budgets } : {}),
+      ...(streaming ? { onAnswerDelta: streaming.onDelta, onAnswerReset: streaming.onReset } : {}),
       signal,
     });
     return { ...answer, sourceName: record.name };

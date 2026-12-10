@@ -258,7 +258,14 @@ describe('POST /api/ai/chat', () => {
         dataSource: { name: 'Shop' },
         query: { status: 'answered', sql: 'SELECT count(*) AS n FROM orders LIMIT 200', cached: false },
       });
-      expect(askData).toHaveBeenCalledWith('user-dsrc', SOURCE_ID, expect.objectContaining({ mode: 'text' }), expect.anything(), expect.any(AbortSignal));
+      expect(askData).toHaveBeenCalledWith(
+        'user-dsrc',
+        SOURCE_ID,
+        expect.objectContaining({ mode: 'text' }),
+        expect.anything(),
+        expect.any(AbortSignal),
+        undefined,
+      );
     });
 
     it('answers 404 for an unknown source and 424 when the source is unusable', async () => {
@@ -344,6 +351,102 @@ describe('POST /api/ai/chat', () => {
         .set('x-test-user', 'user-dsrc-5')
         .send({ ...body, dataSourceId: '../../etc' });
       expect(res.status).toBe(400);
+    });
+  });
+  describe('streamed replies', () => {
+    const SOURCE_ID = '0b9a1f0e-3c1d-4a7e-9f00-2b6f2f1a9c11';
+    const asText = (res: NodeJS.ReadableStream, callback: (err: Error | null, body: string) => void) => {
+      let data = '';
+      res.setEncoding?.('utf8');
+      res.on('data', (chunk: string) => (data += chunk));
+      res.on('end', () => callback(null, data));
+    };
+    /** Parses "event: x\ndata: {...}" blocks. */
+    const events = (text: string) =>
+      text
+        .split('\n\n')
+        .filter(Boolean)
+        .map((block) => {
+          const [eventLine, dataLine] = block.split('\n');
+          return { event: eventLine!.slice('event: '.length), data: JSON.parse(dataLine!.slice('data: '.length)) };
+        });
+    const stream = (app: express.Express, user: string, payload: object) =>
+      request(app)
+        .post('/api/ai/chat')
+        .set('x-test-user', user)
+        .set('Accept', 'text/event-stream')
+        .buffer(true)
+        .parse(asText as unknown as Parameters<request.Test['parse']>[0])
+        .send(payload);
+
+    it('streams a plain chat reply piece by piece, then the final reply', async () => {
+      const client = fakeClient(async (_messages, options) => {
+        options?.onDelta?.('Hi ');
+        options?.onDelta?.('there');
+        return { content: 'Hi there', model: 'test/model', finishReason: 'stop', usage: null };
+      });
+      const res = await stream(makeApp(client), 'user-stream-1', hello);
+      expect(res.status).toBe(200);
+      expect(res.headers['content-type']).toMatch(/^text\/event-stream/);
+      expect(res.headers['x-accel-buffering']).toBe('no');
+      expect(events(res.body as string)).toEqual([
+        { event: 'delta', data: { text: 'Hi ' } },
+        { event: 'delta', data: { text: 'there' } },
+        { event: 'done', data: { reply: 'Hi there', model: 'test/model', finishReason: 'stop' } },
+      ]);
+    });
+
+    it('streams a data answer, including a reset when the answer is retried', async () => {
+      const askData = vi.fn<DataQuestionHandler>(async (_u, _s, _r, _ai, _signal, streaming) => {
+        streaming?.onDelta('Cut');
+        streaming?.onReset();
+        streaming?.onDelta('Two orders are paid.');
+        return {
+          sourceName: 'Shop',
+          reply: 'Two orders are paid.',
+          status: 'answered',
+          sql: 'SELECT 1',
+          tablesUsed: [],
+          result: null,
+          exec: null,
+          aiCalls: 3,
+        };
+      });
+      const client = fakeClient(async () => {
+        throw new Error('the handler makes the AI calls');
+      });
+      const res = await stream(makeApp(client, true, askData), 'user-stream-2', { ...hello, dataSourceId: SOURCE_ID });
+      const list = events(res.body as string);
+      expect(list.map((e) => e.event)).toEqual(['delta', 'reset', 'delta', 'done']);
+      expect(list.at(-1)!.data).toMatchObject({ reply: 'Two orders are paid.', dataSource: { name: 'Shop' } });
+    });
+
+    it('answers with a normal HTTP error before any text, and an error event after', async () => {
+      const early = fakeClient(async () => {
+        throw new AiError('timeout', 'slow');
+      });
+      const before = await stream(makeApp(early), 'user-stream-3', hello);
+      expect(before.status).toBe(504);
+
+      const late = fakeClient(async (_messages, options) => {
+        options?.onDelta?.('Half');
+        throw new AiError('unavailable', 'broke off');
+      });
+      const after = await stream(makeApp(late), 'user-stream-4', hello);
+      expect(after.status).toBe(200);
+      expect(events(after.body as string)).toEqual([
+        { event: 'delta', data: { text: 'Half' } },
+        { event: 'error', data: { status: 502, error: 'AI provider is unavailable' } },
+      ]);
+    });
+
+    it('keeps plain JSON for clients that do not ask for a stream', async () => {
+      const client = fakeClient(async (_messages, options) => {
+        expect(options?.onDelta).toBeUndefined();
+        return { content: 'ok', model: 'test/model', finishReason: 'stop', usage: null };
+      });
+      const res = await request(makeApp(client)).post('/api/ai/chat').set('x-test-user', 'user-stream-5').send(hello);
+      expect(res.body).toEqual({ reply: 'ok', model: 'test/model', finishReason: 'stop' });
     });
   });
 });
