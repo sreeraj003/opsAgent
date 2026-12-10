@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { AiConfig } from '../config.js';
+import type { AiProviderConfig } from '../config.js';
 import {
   AiError,
   type AiClient,
@@ -32,27 +32,29 @@ const completionSchema = z.object({
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
 const BASE_BACKOFF_MS = 500;
 const MAX_BACKOFF_MS = 4_000;
+/** Hard upper bound on max tokens for any call. */
+const MAX_TOKENS_CEILING = 32_768;
 
 type FetchFn = typeof fetch;
 
-function errorForStatus(status: number): AiError {
+function errorForStatus(status: number, label: string): AiError {
   if (status === 401 || status === 403) {
-    return new AiError('auth', `NVIDIA API rejected the API key (HTTP ${status})`, { status });
+    return new AiError('auth', `${label} API rejected the API key (HTTP ${status})`, { status });
   }
-  if (status === 429) return new AiError('rate_limited', 'NVIDIA API rate limit hit', { status });
+  if (status === 429) return new AiError('rate_limited', `${label} API rate limit hit`, { status });
   if (status === 410) {
     // NVIDIA answers 410 Gone for models that have reached end of life.
-    return new AiError('invalid_request', 'NVIDIA API says the model is retired (HTTP 410)', {
+    return new AiError('invalid_request', `${label} API says the model is retired (HTTP 410)`, {
       status,
     });
   }
   if (status === 400 || status === 404 || status === 413 || status === 422) {
     // 404 here usually means the model id is unknown to the account.
-    return new AiError('invalid_request', `NVIDIA API rejected the request (HTTP ${status})`, {
+    return new AiError('invalid_request', `${label} API rejected the request (HTTP ${status})`, {
       status,
     });
   }
-  return new AiError('unavailable', `NVIDIA API returned HTTP ${status}`, { status });
+  return new AiError('unavailable', `${label} API returned HTTP ${status}`, { status });
 }
 
 function retryDelayMs(attempt: number, retryAfter: string | null): number {
@@ -82,16 +84,21 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 /**
- * Client for NVIDIA NIM's OpenAI-compatible API (build.nvidia.com hosted
- * endpoints, or a self-hosted NIM via NVIDIA_BASE_URL). Uses Node's built-in
- * fetch, so no SDK dependency is needed.
+ * Client for an OpenAI-compatible chat completions API: xAI (Grok), NVIDIA
+ * NIM (hosted on build.nvidia.com or self-hosted via its base URL), and
+ * similar. Uses Node's built-in fetch, so no SDK dependency is needed.
  *
- * One deadline (NVIDIA_TIMEOUT_MS) covers all attempts, so retries can never
- * stretch a call past it.
+ * One deadline (the provider timeout) covers all attempts, so retries can
+ * never stretch a call past it. Only safe failures are retried (network
+ * errors, 429 and 5xx), with exponential backoff and full jitter.
  */
-export class NvidiaClient implements AiClient {
-  readonly provider = 'nvidia';
+export class OpenAiCompatibleClient implements AiClient {
+  readonly provider: string;
   readonly defaultModel: string;
+  private readonly label: string;
+  private readonly tokenParam: 'max_tokens' | 'max_completion_tokens';
+  /** Turned off after the provider refuses a response_format once. */
+  private jsonSchemaSupported = true;
   private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
@@ -99,7 +106,10 @@ export class NvidiaClient implements AiClient {
   private readonly maxTokens: number;
   private readonly fetchFn: FetchFn;
 
-  constructor(config: AiConfig & { apiKey: string }, fetchFn: FetchFn = fetch) {
+  constructor(config: AiProviderConfig & { apiKey: string }, fetchFn: FetchFn = fetch) {
+    this.provider = config.provider;
+    this.label = config.label;
+    this.tokenParam = config.tokenParam;
     this.apiKey = config.apiKey;
     this.baseUrl = config.baseUrl;
     this.defaultModel = config.model;
@@ -113,14 +123,27 @@ export class NvidiaClient implements AiClient {
     if (messages.length === 0) {
       throw new AiError('invalid_request', 'At least one message is required');
     }
-    const body = JSON.stringify({
-      model: options.model ?? this.defaultModel,
-      messages,
-      max_tokens: Math.min(options.maxTokens ?? this.maxTokens, this.maxTokens),
-      ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
-      ...(options.topP === undefined ? {} : { top_p: options.topP }),
-      stream: false,
-    });
+    const useSchema = Boolean(options.jsonSchema) && this.jsonSchemaSupported;
+    const makeBody = (withSchema: boolean) =>
+      JSON.stringify({
+        model: options.model ?? this.defaultModel,
+        messages,
+        [this.tokenParam]: Math.min(options.maxTokens ?? this.maxTokens, MAX_TOKENS_CEILING),
+        ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
+        ...(options.topP === undefined ? {} : { top_p: options.topP }),
+        ...(options.reasoningEffort ? { reasoning_effort: options.reasoningEffort } : {}),
+        ...(withSchema && options.jsonSchema
+          ? {
+              response_format: {
+                type: 'json_schema',
+                json_schema: { name: options.jsonSchema.name, schema: options.jsonSchema.schema, strict: true },
+              },
+            }
+          : {}),
+        stream: false,
+      });
+    let body = makeBody(useSchema);
+    let schemaSent = useSchema;
 
     const deadline = AbortSignal.timeout(this.timeoutMs);
     const signal = options.signal ? AbortSignal.any([deadline, options.signal]) : deadline;
@@ -140,14 +163,14 @@ export class NvidiaClient implements AiClient {
           redirect: 'error',
         });
       } catch (err) {
-        if (deadline.aborted) throw new AiError('timeout', 'NVIDIA API timed out', { cause: err });
+        if (deadline.aborted) throw new AiError('timeout', `${this.label} API timed out`, { cause: err });
         if (signal.aborted)
           throw new AiError('aborted', 'AI request was cancelled', { cause: err });
         if (attempt < this.maxRetries) {
           await this.waitBeforeRetry(attempt, null, signal, deadline);
           continue;
         }
-        throw new AiError('unavailable', 'Could not reach the NVIDIA API', { cause: err });
+        throw new AiError('unavailable', `Could not reach the ${this.label} API`, { cause: err });
       }
 
       if (response.ok) return this.parse(response, signal, deadline);
@@ -155,11 +178,20 @@ export class NvidiaClient implements AiClient {
       // Drain the body so the connection can be reused; its content may echo
       // the request, so it is not logged.
       await response.body?.cancel().catch(() => undefined);
+      // Some models or deployments do not support structured output: send
+      // the same request once more without it (the reply is still validated).
+      if (schemaSent && (response.status === 400 || response.status === 422)) {
+        this.jsonSchemaSupported = false;
+        schemaSent = false;
+        body = makeBody(false);
+        attempt--;
+        continue;
+      }
       if (RETRYABLE_STATUSES.has(response.status) && attempt < this.maxRetries) {
         await this.waitBeforeRetry(attempt, response.headers.get('retry-after'), signal, deadline);
         continue;
       }
-      throw errorForStatus(response.status);
+      throw errorForStatus(response.status, this.label);
     }
   }
 
@@ -172,7 +204,7 @@ export class NvidiaClient implements AiClient {
     try {
       await sleep(retryDelayMs(attempt, retryAfter), signal);
     } catch (err) {
-      if (deadline.aborted) throw new AiError('timeout', 'NVIDIA API timed out', { cause: err });
+      if (deadline.aborted) throw new AiError('timeout', `${this.label} API timed out`, { cause: err });
       throw new AiError('aborted', 'AI request was cancelled', { cause: err });
     }
   }
@@ -186,19 +218,20 @@ export class NvidiaClient implements AiClient {
     try {
       json = await response.json();
     } catch (err) {
-      if (deadline.aborted) throw new AiError('timeout', 'NVIDIA API timed out', { cause: err });
+      if (deadline.aborted) throw new AiError('timeout', `${this.label} API timed out`, { cause: err });
       if (signal.aborted) throw new AiError('aborted', 'AI request was cancelled', { cause: err });
-      throw new AiError('bad_response', 'NVIDIA API returned invalid JSON', { cause: err });
+      throw new AiError('bad_response', `${this.label} API returned invalid JSON`, { cause: err });
     }
     const parsed = completionSchema.safeParse(json);
     if (!parsed.success) {
-      throw new AiError('bad_response', 'NVIDIA API response had an unexpected shape');
+      throw new AiError('bad_response', `${this.label} API response had an unexpected shape`);
     }
     const data = parsed.data;
     const choice = data.choices[0]!;
     return {
       content: choice.message.content ?? '',
       model: data.model ?? this.defaultModel,
+      provider: this.provider,
       finishReason: choice.finish_reason ?? null,
       usage: data.usage
         ? {
@@ -211,8 +244,5 @@ export class NvidiaClient implements AiClient {
   }
 }
 
-/** Returns an NVIDIA client, or undefined when NVIDIA_API_KEY is not set. */
-export function createAiClient(config: AiConfig): AiClient | undefined {
-  const { apiKey } = config;
-  return apiKey ? new NvidiaClient({ ...config, apiKey }) : undefined;
-}
+/** The NVIDIA NIM flavour, kept for existing imports and tests. */
+export class NvidiaClient extends OpenAiCompatibleClient {}

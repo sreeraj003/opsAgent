@@ -6,7 +6,7 @@ import helmet from 'helmet';
 import type { Logger } from 'pino';
 import { pinoHttp } from 'pino-http';
 import type { AiClient } from './ai/client.js';
-import { createAiClient } from './ai/nvidia.js';
+import { createAiClient } from './ai/providers.js';
 import { loadSession } from './auth/session.js';
 import type { Config } from './config.js';
 import type { Pool } from './db/pool.js';
@@ -83,7 +83,7 @@ export function createApp(
   api.use('/auth', authRouter(pool, config));
   // One executor per app: it owns the result cache and per-source rate limits.
   const executor = new QueryExecutor(config.dataSources);
-  api.use('/ai', aiRouter(aiClient, config, createDataQuestionHandler(pool, config.dataSources, executor)));
+  api.use('/ai', aiRouter(aiClient, config, createDataQuestionHandler(pool, config.dataSources, executor, config.ai)));
   api.use('/data-sources', dataSourcesRouter(pool, config, executor));
   app.use('/api', api);
 
