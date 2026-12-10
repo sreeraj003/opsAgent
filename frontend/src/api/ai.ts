@@ -30,9 +30,15 @@ export type DataQuery = {
     truncated: boolean
   } | null
   cached: boolean
+  /** Where the SQL came from: written now, reused from earlier in the conversation, or a verified query. */
+  queryOrigin?: 'ai' | 'cache' | 'verified'
+  /** Where the reply came from: written now, reused for unchanged data, or a fixed sentence. */
+  answerOrigin?: 'ai' | 'cache' | 'template'
+  /** The saved question, which can be marked as verified. */
+  exampleId?: string | null
 }
 
-export type DataSourceUsage = { name: string; query: DataQuery }
+export type DataSourceUsage = { name: string; query: DataQuery; sourceId?: string }
 
 export type ChatReply = {
   reply: string

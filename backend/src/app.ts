@@ -83,7 +83,7 @@ export function createApp(
   api.use('/auth', authRouter(pool, config));
   // One executor per app: it owns the result cache and per-source rate limits.
   const executor = new QueryExecutor(config.dataSources);
-  api.use('/ai', aiRouter(aiClient, config, createDataQuestionHandler(pool, config.dataSources, executor, config.ai)));
+  api.use('/ai', aiRouter(aiClient, config, createDataQuestionHandler(pool, config.dataSources, executor, config.ai, logger)));
   api.use('/data-sources', dataSourcesRouter(pool, config, executor));
   app.use('/api', api);
 

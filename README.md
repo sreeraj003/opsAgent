@@ -288,6 +288,38 @@ How a question is answered:
 5. The assistant answers from the returned rows. The chat shows the query
    that ran and a preview of the rows under each answer.
 
+### Fewer AI calls
+
+Each data question needs up to three AI calls (pick tables on large
+schemas, write SQL, write the answer). These skip some of them:
+
+- **Same conversation, same schema**: the approved SQL is reused for
+  `DATA_SQL_CACHE_TTL_SECONDS` (1 hour). Editing the source's tables, dialect
+  or row limit changes the key, so stale SQL is never reused. The query still
+  runs, so the data is current.
+- **Same question, same rows**: the written answer is reused for
+  `DATA_ANSWER_CACHE_TTL_SECONDS` (10 minutes).
+- **Simple results**: no rows, or a single value, are answered with a fixed
+  sentence (`Number of paid orders: 2.`) instead of an AI call
+  (`DATA_ANSWER_TEMPLATES`).
+- **Saved questions** (`DATA_LEARN_EXAMPLES`): a question asked on its own
+  that was answered is saved with its SQL (table `data_source_examples`, up
+  to 100 per source, removed with the source). Up to three similar saved
+  questions are shown to the AI as examples. **Mark query as correct** under
+  an answer, or **Verify** under *Settings > Data sources > Saved questions*,
+  makes the same question always use that query without asking the AI. A
+  reused query is checked by the SQL guard again every time, and if the
+  endpoint rejects it a fresh one is written.
+- **Big results**: when the rows do not fit in the prompt, the server adds a
+  summary computed over all rows (count, sum, min, max and average per
+  numeric column; distinct and most common values otherwise).
+- **Large schemas**: only the relevant tables are sent (see step 1).
+
+Both caches are in memory, per process, scoped to the user and source, and
+bounded in size. The chat shows when a stored query or answer was reused.
+Saved questions hold the user's own question text: set
+`DATA_LEARN_EXAMPLES=false` if that must not be stored.
+
 Adding a source is a three-step wizard:
 
 - **Connection**: name, GET endpoint URL, the query parameter that carries
@@ -324,7 +356,10 @@ API (all require sign-in; responses are `Cache-Control: no-store`):
 | `DELETE /api/data-sources/:id`     | Delete one                                     |
 | `POST /api/data-sources/test`      | Test unsaved settings (with `id`, reuses that source's stored secrets) |
 | `POST /api/data-sources/:id/test`  | Test a saved source and record the result      |
-| `POST /api/ai/chat` with `dataSourceId` | Answer from that source; the reply includes `query: {status, sql, tables, result, cached}` |
+| `POST /api/ai/chat` with `dataSourceId` | Answer from that source; the reply includes `query: {status, sql, tables, result, cached, queryOrigin, answerOrigin, exampleId}` |
+| `GET /api/data-sources/:id/examples` | Saved questions with their SQL, verified first |
+| `PATCH /api/data-sources/:id/examples/:exampleId` | `{ "verified": true \| false }` |
+| `DELETE /api/data-sources/:id/examples/:exampleId` | Remove a saved question |
 
 Safeguards:
 
@@ -441,6 +476,10 @@ All configuration comes from environment variables; see each app's
 | `AI_ANSWER_MAX_TOKENS` | `1536`                  | Token budget for the written answer                    |
 | `AI_SQL_REASONING_EFFORT` | *(none)*             | Optional `reasoning_effort` for the SQL step           |
 | `AI_TIMEOUT_MS` / `AI_MAX_RETRIES` | NVIDIA_* values | Per-call deadline and retries for every provider   |
+| `DATA_SQL_CACHE_TTL_SECONDS` | `3600`            | Reuse SQL for the same conversation and schema (0 = off) |
+| `DATA_ANSWER_CACHE_TTL_SECONDS` | `600`          | Reuse the answer for the same question and rows (0 = off) |
+| `DATA_LEARN_EXAMPLES`  | `true`                  | Save answered questions as examples; reuse verified ones |
+| `DATA_ANSWER_TEMPLATES` | `true`                 | Answer no-row and single-value results without AI      |
 | `AI_STREAM_FIRST_TOKEN_MS` | `20000`             | Streamed call: max wait for the first piece (1000 to 60000) |
 | `AI_STREAM_IDLE_MS`    | `15000`                 | Streamed call: max quiet time between pieces (1000 to 60000) |
 | `AI_BREAKER_FAILURES`  | `5`                     | Failures in a row before a provider is skipped         |

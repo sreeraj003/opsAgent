@@ -36,7 +36,7 @@ export async function readServerMessage(response: Response): Promise<string | un
 }
 
 type RequestOptions = {
-  method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
   signal?: AbortSignal
   /** Defaults to 10 seconds. */

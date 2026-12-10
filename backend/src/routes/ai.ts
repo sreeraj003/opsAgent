@@ -270,6 +270,8 @@ export function aiRouter(
               cache: answer.exec?.cache,
               attempts: answer.exec?.attempts,
               fetchMs: answer.exec?.durationMs,
+              queryOrigin: answer.queryOrigin,
+              answerOrigin: answer.answerOrigin,
               latencyMs: Date.now() - started,
               streamed: out.streaming,
             },
@@ -286,6 +288,9 @@ export function aiRouter(
               tables: answer.tablesUsed,
               result: answer.result,
               cached: answer.exec?.cache === 'hit',
+              queryOrigin: answer.queryOrigin ?? 'ai',
+              answerOrigin: answer.answerOrigin ?? 'ai',
+              exampleId: answer.exampleId ?? null,
             },
           });
         } catch (err) {

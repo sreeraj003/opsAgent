@@ -5,6 +5,7 @@ import { requireAuth } from '../auth/session.js';
 import type { Config } from '../config.js';
 import type { QueryExecutor } from '../dataSources/executor.js';
 import { DataFetchError } from '../dataSources/fetcher.js';
+import { deleteExample, listExamples, setExampleVerified } from '../dataSources/examples.js';
 import { SchemaParseError, parseSchemaText } from '../dataSources/schemaParser.js';
 import {
   InputError,
@@ -222,6 +223,66 @@ export function dataSourcesRouter(pool: Pool, config: Config, executor: QueryExe
       }
       executor.invalidate(id);
       req.log.info({ dataSourceId: id }, 'Data source deleted');
+      res.status(204).end();
+    }),
+  );
+
+  /** Questions this source answered, with their SQL; verified ones are reused as they are. */
+  router.get(
+    '/:id/examples',
+    asyncHandler(async (req, res) => {
+      const id = sourceId(req, res);
+      if (!id) return;
+      const examples = await listExamples(pool, req.user!.id, id);
+      if (!examples) {
+        res.status(404).json({ error: 'Data source not found' });
+        return;
+      }
+      res.json({ examples });
+    }),
+  );
+
+  function exampleId(req: Request, res: Response): string | undefined {
+    const id = req.params.exampleId;
+    if (typeof id === 'string' && UUID_PATTERN.test(id)) return id.toLowerCase();
+    res.status(404).json({ error: 'Saved question not found' });
+    return undefined;
+  }
+
+  router.patch(
+    '/:id/examples/:exampleId',
+    asyncHandler(async (req, res) => {
+      const id = sourceId(req, res);
+      if (!id) return;
+      const example = exampleId(req, res);
+      if (!example) return;
+      const verified = (req.body as { verified?: unknown } | undefined)?.verified;
+      if (typeof verified !== 'boolean' || Object.keys(req.body as object).length !== 1) {
+        res.status(400).json({ error: 'Send {"verified": true} or {"verified": false}' });
+        return;
+      }
+      const updated = await setExampleVerified(pool, req.user!.id, id, example, verified);
+      if (!updated) {
+        res.status(404).json({ error: 'Saved question not found' });
+        return;
+      }
+      req.log.info({ dataSourceId: id, exampleId: example, verified }, 'Saved question updated');
+      res.json({ example: updated });
+    }),
+  );
+
+  router.delete(
+    '/:id/examples/:exampleId',
+    asyncHandler(async (req, res) => {
+      const id = sourceId(req, res);
+      if (!id) return;
+      const example = exampleId(req, res);
+      if (!example) return;
+      if (!(await deleteExample(pool, req.user!.id, id, example))) {
+        res.status(404).json({ error: 'Saved question not found' });
+        return;
+      }
+      req.log.info({ dataSourceId: id, exampleId: example }, 'Saved question deleted');
       res.status(204).end();
     }),
   );

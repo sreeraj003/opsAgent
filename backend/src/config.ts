@@ -246,6 +246,16 @@ const envSchema = z.object({
     .default(5_000_000),
   // How much of the fetched data (as JSON text) is put in front of the AI.
   DATA_SOURCE_MAX_PROMPT_CHARS: z.coerce.number().int().min(1_000).max(200_000).default(60_000),
+  // Reuse the SQL written for the same conversation on the same schema, and
+  // the answer written for the same question over the same rows. 0 turns a
+  // cache off. Kept in memory only.
+  DATA_SQL_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(3_600),
+  DATA_ANSWER_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(600),
+  // Save answered questions with their SQL (per source, in the database) and
+  // show similar ones to the model as examples; verified ones are reused.
+  DATA_LEARN_EXAMPLES: booleanString.default(true),
+  // Answer "no rows" and single-value results without an AI call.
+  DATA_ANSWER_TEMPLATES: booleanString.default(true),
   DATA_SOURCE_TEST_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   DATA_SOURCE_TEST_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(10),
 });
@@ -350,6 +360,11 @@ export type DataSourceConfig = {
   cacheMaxBytes: number;
   maxResponseBytes: number;
   maxPromptChars: number;
+  /** Seconds; 0 turns the cache off. */
+  sqlCacheTtlSeconds: number;
+  answerCacheTtlSeconds: number;
+  learnExamples: boolean;
+  answerTemplates: boolean;
   testRateLimit: { windowMs: number; max: number };
 };
 
@@ -449,6 +464,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       cacheMaxBytes: e.DATA_SOURCE_CACHE_MAX_MB * 1024 * 1024,
       maxResponseBytes: e.DATA_SOURCE_MAX_RESPONSE_BYTES,
       maxPromptChars: e.DATA_SOURCE_MAX_PROMPT_CHARS,
+      sqlCacheTtlSeconds: e.DATA_SQL_CACHE_TTL_SECONDS,
+      answerCacheTtlSeconds: e.DATA_ANSWER_CACHE_TTL_SECONDS,
+      learnExamples: e.DATA_LEARN_EXAMPLES,
+      answerTemplates: e.DATA_ANSWER_TEMPLATES,
       testRateLimit: {
         windowMs: e.DATA_SOURCE_TEST_RATE_LIMIT_WINDOW_MS,
         max: e.DATA_SOURCE_TEST_RATE_LIMIT_MAX,
