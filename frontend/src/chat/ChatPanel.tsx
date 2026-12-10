@@ -63,18 +63,25 @@ function ChatPanel({ dataSources = [], onManageDataSources }: Props) {
 
   const configured = statusState.kind === 'ready' && statusState.status.configured
 
-  const replyAloud = useCallback(
-    (reply: string | null) => {
-      if (reply && synthesis.supported) synthesis.speak(reply)
-    },
-    [synthesis],
-  )
+  /**
+   * Speaks the answer while it streams in. Returns the listener for the
+   * request and a callback for when it settles.
+   */
+  const startSpeaking = useCallback(() => {
+    if (!synthesis.supported) return { listener: undefined, settle: () => {} }
+    const speech = synthesis.speakStream()
+    return {
+      listener: { onDelta: (text: string) => speech.push(text), onReset: () => speech.reset() },
+      settle: (reply: string | null) => (reply ? speech.finish(reply) : speech.stop()),
+    }
+  }, [synthesis])
 
   const sendVoice = useCallback(
     (text: string) => {
-      void chat.send(text, 'voice', dataSourceId).then(replyAloud)
+      const { listener, settle } = startSpeaking()
+      void chat.send(text, 'voice', dataSourceId, listener).then(settle)
     },
-    [chat, replyAloud, dataSourceId],
+    [chat, startSpeaking, dataSourceId],
   )
 
   const recognition = useSpeechRecognition({ onFinalTranscript: sendVoice })
@@ -94,7 +101,7 @@ function ChatPanel({ dataSources = [], onManageDataSources }: Props) {
   useEffect(() => {
     const log = logRef.current
     if (log) log.scrollTop = log.scrollHeight
-  }, [chat.messages, chat.pending])
+  }, [chat.messages, chat.pending, chat.draft])
 
   useEffect(() => {
     if (mode === 'text') textareaRef.current?.focus()
@@ -137,12 +144,14 @@ function ChatPanel({ dataSources = [], onManageDataSources }: Props) {
     setDraft('')
   }
 
+  // Speech starts while the answer is still arriving, so "speaking" wins
+  // over "thinking".
   const voiceState = recognition.listening
     ? 'listening'
-    : chat.pending
-      ? 'thinking'
-      : synthesis.speaking
-        ? 'speaking'
+    : synthesis.speaking
+      ? 'speaking'
+      : chat.pending
+        ? 'thinking'
         : 'idle'
 
   const orbLabel = {
@@ -280,7 +289,17 @@ function ChatPanel({ dataSources = [], onManageDataSources }: Props) {
             {message.dataSource && <DataQueryNote usage={message.dataSource} />}
           </div>
         ))}
-        {chat.pending && (
+        {chat.pending && chat.draft !== null && (
+          // The answer as it arrives. Hidden from screen readers, which hear
+          // the finished message once instead of every fragment.
+          <div className="chat-message chat-message-assistant chat-streaming">
+            <span className="visually-hidden" role="status">
+              Assistant is answering
+            </span>
+            <p aria-hidden="true">{chat.draft}</p>
+          </div>
+        )}
+        {chat.pending && chat.draft === null && (
           <div className="chat-message chat-message-assistant chat-typing" role="status">
             <span className="visually-hidden">Assistant is thinking</span>
             <span aria-hidden="true" className="typing-dots">
@@ -298,9 +317,12 @@ function ChatPanel({ dataSources = [], onManageDataSources }: Props) {
           <button
             type="button"
             onClick={() => {
-              void chat.retry(mode, dataSourceId).then((reply) => {
-                if (mode === 'voice') replyAloud(reply)
-              })
+              if (mode === 'voice') {
+                const { listener, settle } = startSpeaking()
+                void chat.retry(mode, dataSourceId, listener).then(settle)
+              } else {
+                void chat.retry(mode, dataSourceId)
+              }
             }}
             disabled={chat.pending}
           >

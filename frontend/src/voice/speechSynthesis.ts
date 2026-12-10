@@ -40,6 +40,28 @@ export function splitForSpeech(text: string): string[] {
   return chunks.filter(Boolean)
 }
 
+/**
+ * Where the last complete sentence in `text` ends (after its trailing
+ * space), or 0 when there is none yet. A sentence counts as complete once
+ * the space after its end mark has arrived, so "3.5" is not split.
+ */
+export function completeSentencesEnd(text: string): number {
+  let end = 0
+  for (const match of text.matchAll(/[.!?]+["')\]]*\s+/g)) end = match.index + match[0].length
+  return end
+}
+
+/** Feeds an answer that is still arriving to the speech queue. */
+export type SpeechStream = {
+  push(text: string): void
+  /** Drops what was queued; the answer is being written again. */
+  reset(): void
+  /** No more text is coming; speaks the rest, or `fallback` if nothing was said. */
+  finish(fallback?: string | null): void
+  /** Stops at once, e.g. after a failure. */
+  stop(): void
+}
+
 function getSynth(): SpeechSynthesis | undefined {
   return typeof window !== 'undefined' && 'speechSynthesis' in window
     ? window.speechSynthesis
@@ -50,7 +72,7 @@ function getSynth(): SpeechSynthesis | undefined {
 export function useSpeechSynthesis() {
   const [supported] = useState(() => getSynth() !== undefined)
   const [speaking, setSpeaking] = useState(false)
-  // Each speak() call gets a token; callbacks from a cancelled run are ignored.
+  // Each spoken answer gets a token; callbacks from a cancelled run are ignored.
   const runRef = useRef(0)
 
   const cancel = useCallback(() => {
@@ -59,31 +81,86 @@ export function useSpeechSynthesis() {
     setSpeaking(false)
   }, [])
 
-  const speak = useCallback(
-    (text: string, lang?: string) => {
-      const synth = getSynth()
-      if (!synth) return
-      const chunks = splitForSpeech(toSpeakableText(text))
-      if (chunks.length === 0) return
-      synth.cancel()
-      const run = ++runRef.current
-      setSpeaking(true)
-      chunks.forEach((chunk, index) => {
+  /**
+   * Reads an answer aloud while it is still arriving, a sentence at a time,
+   * so speech starts before the whole answer is written.
+   */
+  const speakStream = useCallback((lang?: string): SpeechStream => {
+    const synth = getSynth()
+    synth?.cancel()
+    const run = ++runRef.current
+    let buffer = ''
+    let queued = 0
+    let generation = 0
+    let finished = false
+    let spokeAny = false
+    const active = () => runRef.current === run
+    const settle = () => {
+      if (active() && finished && queued === 0) setSpeaking(false)
+    }
+    const say = (text: string) => {
+      if (!synth || !active()) return
+      const gen = generation
+      for (const chunk of splitForSpeech(toSpeakableText(text))) {
         const utterance = new SpeechSynthesisUtterance(chunk)
         if (lang) utterance.lang = lang
-        const finish = () => {
-          if (runRef.current === run) setSpeaking(false)
+        const done = () => {
+          if (gen !== generation) return
+          queued--
+          settle()
         }
-        if (index === chunks.length - 1) utterance.onend = finish
-        utterance.onerror = finish
+        utterance.onend = done
+        utterance.onerror = done
+        queued++
+        spokeAny = true
+        setSpeaking(true)
         synth.speak(utterance)
-      })
-    },
-    [],
-  )
+      }
+    }
+    return {
+      push(text) {
+        if (!active()) return
+        buffer += text
+        const end = completeSentencesEnd(buffer)
+        if (end > 0) {
+          say(buffer.slice(0, end))
+          buffer = buffer.slice(end)
+        } else if (buffer.length > MAX_CHUNK_CHARS) {
+          // A very long sentence: speak up to the last word boundary.
+          const space = buffer.lastIndexOf(' ', MAX_CHUNK_CHARS)
+          const at = space > 0 ? space : MAX_CHUNK_CHARS
+          say(buffer.slice(0, at))
+          buffer = buffer.slice(at)
+        }
+      },
+      reset() {
+        if (!active()) return
+        generation++
+        synth?.cancel()
+        buffer = ''
+        queued = 0
+        spokeAny = false
+        setSpeaking(false)
+      },
+      finish(fallback) {
+        if (!active()) return
+        if (buffer.trim()) say(buffer)
+        else if (!spokeAny && fallback) say(fallback)
+        buffer = ''
+        finished = true
+        settle()
+      },
+      stop() {
+        if (!active()) return
+        runRef.current++
+        synth?.cancel()
+        setSpeaking(false)
+      },
+    }
+  }, [])
 
   // Stop talking when the component goes away.
   useEffect(() => cancel, [cancel])
 
-  return { supported, speaking, speak, cancel }
+  return { supported, speaking, speakStream, cancel }
 }

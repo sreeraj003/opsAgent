@@ -47,16 +47,23 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
   const aiClient: AiClient = {
     provider: 'nvidia',
     defaultModel: 'test/model',
-    chat: vi.fn(async (messages) => {
+    chat: vi.fn(async (messages, options) => {
       aiCalls.push([...messages]);
       const system = messages[0]!.content;
       if (system.includes('You write SQL')) {
+        // The SQL step is never streamed.
+        if (options?.onDelta) throw new Error('the SQL step must not stream');
         const next = sqlReplies.shift() ?? '{"sql": null, "explanation": "none"}';
         // "!cut!" marks a reply cut off at the token limit.
         const cut = next.startsWith('!cut!');
         return { content: cut ? next.slice(5) : next, model: 'm', finishReason: cut ? 'length' : 'stop', usage: null };
       }
-      return { content: answerReplies.shift() ?? 'Two orders are paid.', model: 'm', finishReason: 'stop', usage: null };
+      const next = answerReplies.shift() ?? 'Two orders are paid.';
+      const cut = next.startsWith('!cut!');
+      const content = cut ? next.slice(5) : next;
+      // Streamed answers arrive word by word.
+      for (const word of content.match(/\S+\s*/g) ?? []) options?.onDelta?.(word);
+      return { content, model: 'm', finishReason: cut ? 'length' : 'stop', usage: null };
     }),
   };
 
@@ -294,6 +301,40 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
     const cut = await ask(app, cookie, body.dataSource.id, 'again');
     expect(cut.body.query.status).toBe('failed');
     expect(cut.body.reply).toBe('The AI service sent an incomplete reply, so no query was run. Please ask again.');
+  });
+
+  it('streams the written answer and finishes with the full reply', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie, { cacheTtlSeconds: 0 });
+    sqlReplies = ['{"sql": "SELECT count(*) AS paid FROM orders"}'];
+    // The first answer is cut off, so it is dropped (reset) and retried.
+    answerReplies = ['!cut!Two orders', 'Two orders are paid.'];
+    const res = await request(app)
+      .post('/api/ai/chat')
+      .set('Cookie', cookie)
+      .set('Accept', 'text/event-stream')
+      .buffer(true)
+      .parse((response, callback) => {
+        let data = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => (data += chunk));
+        response.on('end', () => callback(null, data));
+      })
+      .send({ messages: [{ role: 'user', content: 'How many orders are paid?' }], mode: 'text', dataSourceId: body.dataSource.id });
+    expect(res.headers['content-type']).toMatch(/^text\/event-stream/);
+    const events = (res.body as string)
+      .split('\n\n')
+      .filter(Boolean)
+      .map((block) => ({ event: block.split('\n')[0]!.slice(7), data: JSON.parse(block.split('\n')[1]!.slice(6)) }));
+    expect(events.map((e) => e.event)).toEqual(['delta', 'delta', 'reset', 'delta', 'delta', 'delta', 'delta', 'done']);
+    expect(
+      events
+        .slice(3, -1)
+        .map((e) => e.data.text)
+        .join(''),
+    ).toBe('Two orders are paid.');
+    expect(events.at(-1)!.data).toMatchObject({ reply: 'Two orders are paid.', query: { status: 'answered' } });
   });
 
   it('never sends rejected SQL to the endpoint', async () => {

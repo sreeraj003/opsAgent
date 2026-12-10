@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { CHAT_LIMITS, trimHistory } from '../api/ai'
-import { splitForSpeech, toSpeakableText } from './speechSynthesis'
+import { completeSentencesEnd, splitForSpeech, toSpeakableText } from './speechSynthesis'
 
 describe('toSpeakableText', () => {
   it('drops markdown so it is not read aloud', () => {
@@ -45,5 +45,14 @@ describe('trimHistory', () => {
       CHAT_LIMITS.maxTotalChars,
     )
     expect(kept.at(-1)).toEqual({ role: 'user', content: 'hi' })
+  })
+})
+
+describe('completeSentencesEnd', () => {
+  it('finds where the finished sentences end in text that is still arriving', () => {
+    expect(completeSentencesEnd('Revenue was 3.5')).toBe(0)
+    expect(completeSentencesEnd('Revenue was 3.5 million. Top rep')).toBe('Revenue was 3.5 million. '.length)
+    expect(completeSentencesEnd('Done! Really? Yes.')).toBe('Done! Really? '.length)
+    expect(completeSentencesEnd('He said "hi." Then')).toBe('He said "hi." '.length)
   })
 })

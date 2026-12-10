@@ -252,3 +252,84 @@ describe('xAI (Grok) provider', () => {
   });
 });
 
+
+describe('streamed replies', () => {
+  const encoder = new TextEncoder();
+
+  /** A server-sent event response; each entry is written as its own chunk, after an optional pause. */
+  function sseResponse(parts: Array<string | { pause: number }>) {
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        for (const part of parts) {
+          if (typeof part === 'string') controller.enqueue(encoder.encode(part));
+          else await new Promise((r) => setTimeout(r, part.pause));
+        }
+        controller.close();
+      },
+    });
+    return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  }
+  const event = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
+  const piece = (text: string, finish: string | null = null) =>
+    event({ model: 'm-1', choices: [{ index: 0, delta: { content: text }, finish_reason: finish }] });
+
+  it('passes each piece on as it arrives and returns the whole reply', async () => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(
+      sseResponse([
+        ': keep-alive\n\n',
+        piece('Hel'),
+        // An event split across two network chunks.
+        'data: {"choices":[{"delta":{"content":"lo"},',
+        '"finish_reason":null}]}\n\n',
+        piece('!', 'stop'),
+        event({ choices: [], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } }),
+        'data: [DONE]\n\n',
+      ]),
+    );
+    const pieces: string[] = [];
+    const result = await makeClient(fetchFn).chat([{ role: 'user', content: 'hi' }], {
+      onDelta: (text) => pieces.push(text),
+    });
+    expect(pieces).toEqual(['Hel', 'lo', '!']);
+    expect(result).toMatchObject({ content: 'Hello!', model: 'm-1', finishReason: 'stop', usage: { totalTokens: 5 } });
+    const init = fetchFn.mock.calls[0]![1]!;
+    expect(JSON.parse(init.body as string).stream).toBe(true);
+    expect((init.headers as Record<string, string>).Accept).toBe('text/event-stream');
+  });
+
+  it('times out when nothing arrives in time, or the stream goes quiet', async () => {
+    const slowStart = vi.fn<typeof fetch>(async (_url, init) => {
+      await new Promise((resolve, reject) => {
+        init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason));
+        setTimeout(resolve, 500);
+      });
+      return sseResponse([piece('late', 'stop'), 'data: [DONE]\n\n']);
+    });
+    const quiet = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(piece('Hi')));
+          init!.signal!.addEventListener('abort', () => controller.error(init!.signal!.reason));
+        },
+      });
+      return new Response(body, { status: 200 });
+    });
+    const options = { onDelta: () => undefined };
+    const fast = { streamFirstTokenMs: 50, streamIdleMs: 50, maxRetries: 0 };
+    await expect(makeClient(slowStart, fast).chat([{ role: 'user', content: 'q' }], options)).rejects.toMatchObject({
+      kind: 'timeout',
+      message: expect.stringMatching(/sent nothing within 50 ms/),
+    });
+    await expect(makeClient(quiet, fast).chat([{ role: 'user', content: 'q' }], options)).rejects.toMatchObject({
+      kind: 'timeout',
+      message: expect.stringMatching(/went quiet/),
+    });
+  });
+
+  it('reports a stream that ends without its end marker', async () => {
+    const fetchFn = vi.fn<typeof fetch>().mockResolvedValue(sseResponse([piece('Half')]));
+    await expect(
+      makeClient(fetchFn).chat([{ role: 'user', content: 'q' }], { onDelta: () => undefined }),
+    ).rejects.toMatchObject({ kind: 'unavailable', message: expect.stringMatching(/ended early/) });
+  });
+});
