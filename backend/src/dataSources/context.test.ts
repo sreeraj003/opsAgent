@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractRows, snapshotData } from './context.js';
+import { extractRows, snapshotData, summarizeRows } from './context.js';
 
 describe('extractRows', () => {
   it('finds rows in common envelopes', () => {
@@ -32,5 +32,17 @@ describe('snapshotData', () => {
     const snapshot = snapshotData({ big: 'x'.repeat(500) }, 100);
     expect(snapshot.truncated).toBe(true);
     expect(snapshot.totalRows).toBeUndefined();
+  });
+});
+
+describe('summarizeRows', () => {
+  it('describes numeric and text columns over all rows', () => {
+    const rows = Array.from({ length: 10 }, (_, i) => ({ rep: i < 7 ? 'Asha' : 'Ben', total: i + 1, amount: `${i}.5` }));
+    const summary = summarizeRows(rows);
+    expect(summary).toContain('rows: 10');
+    expect(summary).toContain('total: numeric, 10 values, sum 55, min 1, max 10, average 5.5');
+    expect(summary).toContain('amount: numeric, 10 values, sum 50, min 0.5, max 9.5, average 5');
+    expect(summary).toContain('rep: 10 values, 2 distinct; most common: "Asha" x7, "Ben" x3');
+    expect(summarizeRows([])).toBe('');
   });
 });

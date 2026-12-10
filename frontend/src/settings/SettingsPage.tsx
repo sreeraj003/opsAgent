@@ -7,6 +7,7 @@ import {
   type DataSource,
 } from '../api/dataSources'
 import DataSourceWizard from './DataSourceWizard'
+import SavedQuestions from './SavedQuestions'
 import TestResultView, { type TestState } from './TestResultView'
 import type { DataSourcesState } from './useDataSources'
 
@@ -211,6 +212,8 @@ function SettingsPage({ state, reload }: Props) {
                   )}
 
                   <TestResultView state={test} />
+
+                  {source.tableCount > 0 && <SavedQuestions sourceId={source.id} sourceName={source.name} />}
 
                   {isEditing && (
                     <DataSourceWizard
