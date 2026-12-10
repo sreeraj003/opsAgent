@@ -87,3 +87,31 @@ describe('ResilientAiClient', () => {
     expect(fallback.calls).toHaveLength(0);
   });
 });
+
+describe('ResilientAiClient with streaming', () => {
+  it('fails over before any text was streamed, but not after', async () => {
+    const quietFail = fake('xai', async () => {
+      throw new AiError('timeout', 'nothing yet');
+    });
+    const backup = fake('nvidia', async (options) => {
+      options.onDelta?.('from backup');
+      return 'from backup';
+    });
+    const pieces: string[] = [];
+    const client = new ResilientAiClient(quietFail, backup, { breaker });
+    const result = await client.chat([{ role: 'user', content: 'q' }], { onDelta: (t) => pieces.push(t) });
+    expect(result.content).toBe('from backup');
+    expect(pieces).toEqual(['from backup']);
+
+    const midStreamFail = fake('xai', async (options) => {
+      options.onDelta?.('partial');
+      throw new AiError('unavailable', 'broke off');
+    });
+    const unused = fake('nvidia', async () => 'never');
+    const strict = new ResilientAiClient(midStreamFail, unused, { breaker });
+    await expect(strict.chat([{ role: 'user', content: 'q' }], { onDelta: () => undefined })).rejects.toMatchObject({
+      kind: 'unavailable',
+    });
+    expect(unused.calls).toHaveLength(0);
+  });
+});

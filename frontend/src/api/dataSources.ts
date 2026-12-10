@@ -170,3 +170,32 @@ export async function parseSchema(text: string, fileName: string): Promise<Table
     columns: t.columns.map((c) => ({ ...c, hidden: false })),
   }))
 }
+
+/** A question the source answered, with the approved SQL. Verified ones are reused as they are. */
+export type SavedQuestion = {
+  id: string
+  question: string
+  sql: string
+  explanation: string
+  verified: boolean
+  useCount: number
+  createdAt: string
+  lastUsedAt: string
+}
+
+export async function listSavedQuestions(id: string, signal?: AbortSignal): Promise<SavedQuestion[]> {
+  const { examples } = await requestJson<{ examples: SavedQuestion[] }>(`${path(id)}/examples`, { signal })
+  return examples
+}
+
+export async function setQuestionVerified(id: string, questionId: string, verified: boolean): Promise<SavedQuestion> {
+  const { example } = await requestJson<{ example: SavedQuestion }>(
+    `${path(id)}/examples/${encodeURIComponent(questionId)}`,
+    { method: 'PATCH', body: { verified } },
+  )
+  return example
+}
+
+export function deleteSavedQuestion(id: string, questionId: string): Promise<void> {
+  return requestJson<void>(`${path(id)}/examples/${encodeURIComponent(questionId)}`, { method: 'DELETE' })
+}

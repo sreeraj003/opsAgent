@@ -78,6 +78,7 @@ The backend also has:
 | `npm run db:rollback`                | Undo the most recent migration                 |
 | `npm run db:migration:new -- <name>` | Create a new SQL migration file                |
 | `npm run user:create -- --email <e>` | Create a user (prompts for the password)       |
+| `npm run regression -- --email <e> --source <id>` | Replay rated questions of a source |
 
 The backend's auth tests run against a real database when `TEST_DATABASE_URL`
 is set and are skipped otherwise. Point it at a throwaway database, because
@@ -183,6 +184,64 @@ How calls are made reliable and cheap:
   must finish within `DATA_QUESTION_DEADLINE_MS` (504 otherwise), and each
   user may run `DATA_QUESTION_MAX_CONCURRENT` questions at once (429 beyond).
 
+### Streamed answers
+
+When the browser sends `Accept: text/event-stream`, `POST /api/ai/chat`
+streams the written answer as server-sent events instead of waiting for the
+whole reply. Writing SQL is never streamed; only the final answer is.
+
+| Event   | Data                         | Meaning                                         |
+| ------- | ---------------------------- | ----------------------------------------------- |
+| `delta` | `{ "text": "..." }`          | The next piece of the answer                    |
+| `reset` | `{}`                         | Drop the text so far; the answer is being retried |
+| `done`  | the normal JSON reply        | Final reply, query details and rows             |
+| `error` | `{ "status", "error" }`      | Failed after text was sent                      |
+
+The stream only starts with the first event, so a failure before any text
+still gets a normal HTTP status. A call that sends nothing within
+`AI_STREAM_FIRST_TOKEN_MS` (20 s), or goes quiet for `AI_STREAM_IDLE_MS`
+(15 s), is stopped as a timeout. Before any text is sent it may still fail
+over to the other provider; after that it is never retried, so the user
+never sees text twice. In voice mode the browser starts reading the answer
+aloud as soon as the first sentence is complete. Clients that only accept
+JSON get the same reply as before. nginx is told not to buffer the stream
+(`X-Accel-Buffering: no`).
+
+### Monitoring AI quality
+
+- **Per-call logs**: every AI call is logged as `AI call` (or `AI call
+  failed`) with provider, model, step (`chat`, `sql`, `answer`), latency,
+  prompt and completion tokens, finish reason, HTTP attempts, providers
+  tried and the failure kind. Messages, SQL and rows are never logged.
+- **Metrics**: `GET /api/admin/metrics` reports, over the last 500 questions
+  and AI calls since the server started: answer rate, blocked rate (refused
+  by the SQL guard), no-query and failure rates, median and 95th-percentile
+  time per question and per step, AI calls per question, cut-off and error
+  rates, failovers, tokens, cache/template use and ratings. In-memory, per
+  process; it resets on restart.
+- **Alerts**: answer rate under 70% or 95th percentile over 30 s (after 10
+  questions), or more than 10% cut-off or 20% failing AI calls (after 10
+  calls). They show in the metrics view and are logged once when they start
+  (`AI quality alert raised`) and when they clear.
+- **Metrics view**: signed-in users whose email is in `ADMIN_EMAILS` get a
+  **Metrics** tab in the web app; everyone else gets 403 from the endpoint.
+- **Ratings and regression set**: 👍/👎 under a data answer stores the
+  question, its SQL and the rating for that source (table
+  `data_question_feedback`, removed with the source or the user;
+  `GET /api/data-sources/:id/feedback` lists them). Replay them after
+  changing the model, prompt or schema:
+
+  ```sh
+  docker compose exec backend node dist/cli/regression.js --email you@example.com --source <data source id>
+  # or, for local dev:
+  npm run regression -- --email you@example.com --source <data source id>
+  ```
+
+  A 👍 question passes when the new query returns the same rows as the
+  approved one; a 👎 question passes when the new query differs from the
+  rejected one. It prints only questions and verdicts, exits 1 on a failure,
+  and calls the AI and the endpoint for every question.
+
 ### Self-hosting a NIM
 
 To run the model on your own GPU instead of the hosted API, start an NVIDIA
@@ -265,6 +324,38 @@ How a question is answered:
 5. The assistant answers from the returned rows. The chat shows the query
    that ran and a preview of the rows under each answer.
 
+### Fewer AI calls
+
+Each data question needs up to three AI calls (pick tables on large
+schemas, write SQL, write the answer). These skip some of them:
+
+- **Same conversation, same schema**: the approved SQL is reused for
+  `DATA_SQL_CACHE_TTL_SECONDS` (1 hour). Editing the source's tables, dialect
+  or row limit changes the key, so stale SQL is never reused. The query still
+  runs, so the data is current.
+- **Same question, same rows**: the written answer is reused for
+  `DATA_ANSWER_CACHE_TTL_SECONDS` (10 minutes).
+- **Simple results**: no rows, or a single value, are answered with a fixed
+  sentence (`Number of paid orders: 2.`) instead of an AI call
+  (`DATA_ANSWER_TEMPLATES`).
+- **Saved questions** (`DATA_LEARN_EXAMPLES`): a question asked on its own
+  that was answered is saved with its SQL (table `data_source_examples`, up
+  to 100 per source, removed with the source). Up to three similar saved
+  questions are shown to the AI as examples. **Mark query as correct** under
+  an answer, or **Verify** under *Settings > Data sources > Saved questions*,
+  makes the same question always use that query without asking the AI. A
+  reused query is checked by the SQL guard again every time, and if the
+  endpoint rejects it a fresh one is written.
+- **Big results**: when the rows do not fit in the prompt, the server adds a
+  summary computed over all rows (count, sum, min, max and average per
+  numeric column; distinct and most common values otherwise).
+- **Large schemas**: only the relevant tables are sent (see step 1).
+
+Both caches are in memory, per process, scoped to the user and source, and
+bounded in size. The chat shows when a stored query or answer was reused.
+Saved questions hold the user's own question text: set
+`DATA_LEARN_EXAMPLES=false` if that must not be stored.
+
 Adding a source is a three-step wizard:
 
 - **Connection**: name, GET endpoint URL, the query parameter that carries
@@ -301,7 +392,13 @@ API (all require sign-in; responses are `Cache-Control: no-store`):
 | `DELETE /api/data-sources/:id`     | Delete one                                     |
 | `POST /api/data-sources/test`      | Test unsaved settings (with `id`, reuses that source's stored secrets) |
 | `POST /api/data-sources/:id/test`  | Test a saved source and record the result      |
-| `POST /api/ai/chat` with `dataSourceId` | Answer from that source; the reply includes `query: {status, sql, tables, result, cached}` |
+| `POST /api/ai/chat` with `dataSourceId` | Answer from that source; the reply includes `query: {status, sql, tables, result, cached, queryOrigin, answerOrigin, exampleId}` |
+| `GET /api/data-sources/:id/examples` | Saved questions with their SQL, verified first |
+| `PATCH /api/data-sources/:id/examples/:exampleId` | `{ "verified": true \| false }` |
+| `DELETE /api/data-sources/:id/examples/:exampleId` | Remove a saved question |
+| `GET /api/data-sources/:id/feedback` | Rated answers (the source's regression set) |
+| `POST /api/ai/feedback` | `{ dataSourceId, question, sql, interpretation?, rating: "up" \| "down", comment? }` |
+| `GET /api/admin/metrics` | AI and question metrics (`ADMIN_EMAILS` only) |
 
 Safeguards:
 
@@ -418,6 +515,13 @@ All configuration comes from environment variables; see each app's
 | `AI_ANSWER_MAX_TOKENS` | `1536`                  | Token budget for the written answer                    |
 | `AI_SQL_REASONING_EFFORT` | *(none)*             | Optional `reasoning_effort` for the SQL step           |
 | `AI_TIMEOUT_MS` / `AI_MAX_RETRIES` | NVIDIA_* values | Per-call deadline and retries for every provider   |
+| `ADMIN_EMAILS`         | *(none)*                | Comma-separated emails that may open the AI metrics    |
+| `DATA_SQL_CACHE_TTL_SECONDS` | `3600`            | Reuse SQL for the same conversation and schema (0 = off) |
+| `DATA_ANSWER_CACHE_TTL_SECONDS` | `600`          | Reuse the answer for the same question and rows (0 = off) |
+| `DATA_LEARN_EXAMPLES`  | `true`                  | Save answered questions as examples; reuse verified ones |
+| `DATA_ANSWER_TEMPLATES` | `true`                 | Answer no-row and single-value results without AI      |
+| `AI_STREAM_FIRST_TOKEN_MS` | `20000`             | Streamed call: max wait for the first piece (1000 to 60000) |
+| `AI_STREAM_IDLE_MS`    | `15000`                 | Streamed call: max quiet time between pieces (1000 to 60000) |
 | `AI_BREAKER_FAILURES`  | `5`                     | Failures in a row before a provider is skipped         |
 | `AI_BREAKER_COOLDOWN_MS` | `30000`               | How long a failing provider is skipped                 |
 | `DATA_QUESTION_DEADLINE_MS` | `90000`            | Deadline for a whole data question (10000 to 110000)   |

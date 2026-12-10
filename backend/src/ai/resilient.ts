@@ -107,25 +107,42 @@ export class ResilientAiClient implements AiClient {
     const lanes = [this.primary, this.fallback].filter((lane): lane is Lane => Boolean(lane));
     if (preferFallback && lanes.length > 1) lanes.reverse();
 
+    // Once text has been streamed to the caller, switching provider would
+    // repeat or contradict it, so failures after that point are final.
+    let streamed = false;
+    const onDelta = rest.onDelta
+      ? (text: string) => {
+          streamed = true;
+          rest.onDelta!(text);
+        }
+      : undefined;
+
     let lastError: unknown;
+    let tried = 0;
     for (const lane of lanes) {
       if (!lane.breaker.allow()) {
         lastError = new AiError('unavailable', `${lane.client.provider} is failing; skipped for a short while`);
         continue;
       }
+      tried++;
       const isPrimary = lane === this.primary;
       const model = rest.model ?? (isPrimary ? this.options.models?.[purpose] : this.options.fallbackModel);
       try {
-        const result = await lane.client.chat(messages, { ...rest, purpose, ...(model ? { model } : {}) });
+        const result = await lane.client.chat(messages, {
+          ...rest,
+          purpose,
+          ...(model ? { model } : {}),
+          ...(onDelta ? { onDelta } : {}),
+        });
         lane.breaker.success();
-        return result;
+        return { ...result, providersTried: tried };
       } catch (err) {
         if (!(err instanceof AiError)) throw err;
         if (err.kind === 'aborted') throw err;
         if (PROVIDER_FAILURES.has(err.kind)) lane.breaker.failure();
         else lane.breaker.success();
         lastError = err;
-        if (!FAILOVER_KINDS.has(err.kind) || options.signal?.aborted) throw err;
+        if (!FAILOVER_KINDS.has(err.kind) || options.signal?.aborted || streamed) throw err;
       }
     }
     throw lastError instanceof AiError

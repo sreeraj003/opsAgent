@@ -47,16 +47,23 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
   const aiClient: AiClient = {
     provider: 'nvidia',
     defaultModel: 'test/model',
-    chat: vi.fn(async (messages) => {
+    chat: vi.fn(async (messages, options) => {
       aiCalls.push([...messages]);
       const system = messages[0]!.content;
       if (system.includes('You write SQL')) {
+        // The SQL step is never streamed.
+        if (options?.onDelta) throw new Error('the SQL step must not stream');
         const next = sqlReplies.shift() ?? '{"sql": null, "explanation": "none"}';
         // "!cut!" marks a reply cut off at the token limit.
         const cut = next.startsWith('!cut!');
         return { content: cut ? next.slice(5) : next, model: 'm', finishReason: cut ? 'length' : 'stop', usage: null };
       }
-      return { content: answerReplies.shift() ?? 'Two orders are paid.', model: 'm', finishReason: 'stop', usage: null };
+      const next = answerReplies.shift() ?? 'Two orders are paid.';
+      const cut = next.startsWith('!cut!');
+      const content = cut ? next.slice(5) : next;
+      // Streamed answers arrive word by word.
+      for (const word of content.match(/\S+\s*/g) ?? []) options?.onDelta?.(word);
+      return { content, model: 'm', finishReason: cut ? 'length' : 'stop', usage: null };
     }),
   };
 
@@ -67,6 +74,11 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
       DATA_SOURCE_ENCRYPTION_KEY: KEY,
       DATA_SOURCE_ALLOW_PRIVATE_HOSTS: 'true',
       DATA_SOURCE_TIMEOUT_MS: '3000',
+      // Most tests check one AI round trip at a time; the memory test turns these on.
+      DATA_ANSWER_TEMPLATES: 'false',
+      DATA_SQL_CACHE_TTL_SECONDS: '0',
+      DATA_ANSWER_CACHE_TTL_SECONDS: '0',
+      DATA_LEARN_EXAMPLES: 'false',
       ...env,
     });
     return createApp(config, silentLogger, pool, aiClient);
@@ -294,6 +306,132 @@ describe.skipIf(!databaseUrl)('data sources (PostgreSQL)', () => {
     const cut = await ask(app, cookie, body.dataSource.id, 'again');
     expect(cut.body.query.status).toBe('failed');
     expect(cut.body.reply).toBe('The AI service sent an incomplete reply, so no query was run. Please ask again.');
+  });
+
+  it('streams the written answer and finishes with the full reply', async () => {
+    const app = makeApp();
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie, { cacheTtlSeconds: 0 });
+    sqlReplies = ['{"sql": "SELECT count(*) AS paid FROM orders"}'];
+    // The first answer is cut off, so it is dropped (reset) and retried.
+    answerReplies = ['!cut!Two orders', 'Two orders are paid.'];
+    const res = await request(app)
+      .post('/api/ai/chat')
+      .set('Cookie', cookie)
+      .set('Accept', 'text/event-stream')
+      .buffer(true)
+      .parse((response, callback) => {
+        let data = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => (data += chunk));
+        response.on('end', () => callback(null, data));
+      })
+      .send({ messages: [{ role: 'user', content: 'How many orders are paid?' }], mode: 'text', dataSourceId: body.dataSource.id });
+    expect(res.headers['content-type']).toMatch(/^text\/event-stream/);
+    const events = (res.body as string)
+      .split('\n\n')
+      .filter(Boolean)
+      .map((block) => ({ event: block.split('\n')[0]!.slice(7), data: JSON.parse(block.split('\n')[1]!.slice(6)) }));
+    expect(events.map((e) => e.event)).toEqual(['delta', 'delta', 'reset', 'delta', 'delta', 'delta', 'delta', 'done']);
+    expect(
+      events
+        .slice(3, -1)
+        .map((e) => e.data.text)
+        .join(''),
+    ).toBe('Two orders are paid.');
+    expect(events.at(-1)!.data).toMatchObject({ reply: 'Two orders are paid.', query: { status: 'answered' } });
+  });
+
+  it('remembers answered questions: templates, caches, saved and verified queries', async () => {
+    const memoryOn = {
+      DATA_ANSWER_TEMPLATES: 'true',
+      DATA_SQL_CACHE_TTL_SECONDS: '600',
+      DATA_ANSWER_CACHE_TTL_SECONDS: '600',
+      DATA_LEARN_EXAMPLES: 'true',
+    };
+    const app = makeApp(memoryOn);
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie, { cacheTtlSeconds: 0 });
+    const id = body.dataSource.id as string;
+
+    // A single value is answered from a template: one AI call (the SQL).
+    sqlReplies = ['{"sql": "SELECT count(*) AS paid FROM orders", "explanation": "Number of paid orders"}'];
+    const first = await ask(app, cookie, id, 'How many orders are paid?');
+    expect(first.body.reply).toBe('Number of paid orders: 2.');
+    expect(first.body.query).toMatchObject({ queryOrigin: 'ai', answerOrigin: 'template', exampleId: expect.any(String) });
+    expect(aiCalls).toHaveLength(1);
+
+    // The same question again reuses the SQL: no AI call at all.
+    const again = await ask(app, cookie, id, 'How many orders are paid?');
+    expect(again.body.query).toMatchObject({ queryOrigin: 'cache', status: 'answered' });
+    expect(aiCalls).toHaveLength(1);
+
+    // Rows that need explaining are written by the AI once, then reused for the same data.
+    sqlReplies = ['{"sql": "SELECT id, status FROM orders", "explanation": "All orders"}'];
+    answerReplies = ['Three orders: two paid, one open.'];
+    const listed = await ask(app, cookie, id, 'List the orders');
+    expect(listed.body).toMatchObject({ reply: 'Three orders: two paid, one open.', query: { answerOrigin: 'ai' } });
+    const listedAgain = await ask(app, cookie, id, 'List the orders');
+    expect(listedAgain.body).toMatchObject({ reply: 'Three orders: two paid, one open.', query: { queryOrigin: 'cache', answerOrigin: 'cache' } });
+    expect(aiCalls).toHaveLength(3);
+
+    // Saved questions can be listed, verified and deleted by their owner only.
+    const saved = await request(app).get(`/api/data-sources/${id}/examples`).set('Cookie', cookie);
+    expect(saved.body.examples.map((e: { question: string }) => e.question).sort()).toEqual(['How many orders are paid?', 'List the orders']);
+    const exampleId = first.body.query.exampleId as string;
+    const other = await signIn(app, 'b@example.com');
+    expect((await request(app).patch(`/api/data-sources/${id}/examples/${exampleId}`).set('Cookie', other).send({ verified: true })).status).toBe(404);
+    expect((await request(app).patch(`/api/data-sources/${id}/examples/${exampleId}`).set('Cookie', cookie).send({ verified: 'yes' })).status).toBe(400);
+    const verified = await request(app).patch(`/api/data-sources/${id}/examples/${exampleId}`).set('Cookie', cookie).send({ verified: true });
+    expect(verified.body.example).toMatchObject({ verified: true, sql: expect.stringMatching(/^SELECT COUNT\(\*\) AS "paid" FROM "orders"/) });
+
+    // A verified query is reused for the same question, even after a restart (fresh caches).
+    const restarted = makeApp(memoryOn);
+    const reused = await ask(restarted, cookie, id, 'how many orders are PAID');
+    expect(reused.body.query).toMatchObject({ queryOrigin: 'verified', exampleId });
+    expect(aiCalls).toHaveLength(3);
+
+    // A similar question gets the saved ones as examples in the SQL prompt.
+    sqlReplies = ['{"sql": "SELECT count(*) AS open FROM orders", "explanation": "Number of open orders"}'];
+    await ask(restarted, cookie, id, 'How many orders are open?');
+    const prompt = aiCalls.at(-1)![0]!.content;
+    expect(prompt).toContain('<examples>\nQ: How many orders are paid?\nSQL: SELECT COUNT(*) AS "paid" FROM "orders"');
+
+    expect((await request(app).delete(`/api/data-sources/${id}/examples/${exampleId}`).set('Cookie', cookie)).status).toBe(204);
+    expect((await request(app).delete(`/api/data-sources/${id}/examples/${exampleId}`).set('Cookie', cookie)).status).toBe(404);
+  });
+
+  it('records thumbs up/down as the source regression set, and shows metrics to admins only', async () => {
+    const app = makeApp({ ADMIN_EMAILS: 'A@example.com' });
+    const cookie = await signIn(app, 'a@example.com');
+    const { body } = await createSource(app, cookie);
+    const id = body.dataSource.id as string;
+    const send = (who: string, payload: object) => request(app).post('/api/ai/feedback').set('Cookie', who).send(payload);
+    const up = { dataSourceId: id, question: 'How many orders are paid?', sql: 'SELECT 1', interpretation: 'Paid orders', rating: 'up' };
+
+    expect((await send(cookie, up)).status).toBe(201);
+    expect((await send(cookie, { ...up, rating: 'down', comment: 'Wrong table' })).status).toBe(201);
+    expect((await send(cookie, { ...up, rating: 'meh' })).status).toBe(400);
+    expect((await send(cookie, { ...up, extra: 1 })).status).toBe(400);
+    expect((await send(cookie, { ...up, question: 'bad\u0007' })).status).toBe(400);
+    const other = await signIn(app, 'b@example.com');
+    expect((await send(other, up)).status).toBe(404);
+
+    const set = await request(app).get(`/api/data-sources/${id}/feedback`).set('Cookie', cookie);
+    expect(set.body.feedback.map((f: { rating: string }) => f.rating).sort()).toEqual(['down', 'up']);
+    expect((await request(app).get(`/api/data-sources/${id}/feedback`).set('Cookie', other)).status).toBe(404);
+
+    // Metrics: admin only, and only counts.
+    expect((await request(app).get('/api/auth/me').set('Cookie', cookie)).body.isAdmin).toBe(true);
+    expect((await request(app).get('/api/auth/me').set('Cookie', other)).body.isAdmin).toBe(false);
+    expect((await request(app).get('/api/admin/metrics').set('Cookie', other)).status).toBe(403);
+    sqlReplies = ['{"sql": "SELECT count(*) AS paid FROM orders"}'];
+    await ask(app, cookie, id);
+    const metrics = await request(app).get('/api/admin/metrics').set('Cookie', cookie);
+    expect(metrics.status).toBe(200);
+    expect(metrics.body.recent).toMatchObject({ questions: 1, answerRate: 1 });
+    expect(metrics.body.totals).toMatchObject({ aiCalls: 2, feedback: { up: 1, down: 1 } });
+    expect(JSON.stringify(metrics.body)).not.toMatch(/orders|paid/i);
   });
 
   it('never sends rejected SQL to the endpoint', async () => {

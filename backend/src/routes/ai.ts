@@ -6,6 +6,9 @@ import { requireAuth } from '../auth/session.js';
 import type { Config } from '../config.js';
 import type { DataQuestionHandler } from '../dataSources/ask.js';
 import { DataFetchError } from '../dataSources/fetcher.js';
+import { feedbackSchema, recordFeedback } from '../dataSources/feedback.js';
+import type { Pool } from '../db/pool.js';
+import type { Metrics } from '../observability/metrics.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 
 /** Fixed public messages: upstream details stay in the server log. */
@@ -19,14 +22,85 @@ const PUBLIC_ERRORS: Record<Exclude<AiErrorKind, 'aborted'>, { status: number; e
   bad_response: { status: 502, error: 'AI provider returned an unexpected response' },
 };
 
-export function sendAiError(res: Response, err: AiError): void {
-  if (err.kind === 'aborted') return; // The client is gone; nothing to send.
-  const { status, error } = PUBLIC_ERRORS[err.kind];
+/** Logs an AI failure and returns its fixed public status and message. */
+function publicAiError(res: Response, err: AiError): { status: number; error: string } | null {
+  if (err.kind === 'aborted') return null; // The client is gone; nothing to send.
   res.req.log.warn(
     { aiErrorKind: err.kind, upstreamStatus: err.upstreamStatus, detail: err.message },
     'AI request failed',
   );
-  res.status(status).json({ error });
+  return PUBLIC_ERRORS[err.kind];
+}
+
+export function sendAiError(res: Response, err: AiError): void {
+  const failure = publicAiError(res, err);
+  if (failure) res.status(failure.status).json({ error: failure.error });
+}
+
+/**
+ * Answers one chat turn as plain JSON, or as server-sent events when the
+ * client asked for text/event-stream:
+ *   event: delta  data: {"text": "..."}   a piece of the answer
+ *   event: reset  data: {}                drop the text so far (answer retried)
+ *   event: done   data: <the JSON reply>  the final reply, same as non-streamed
+ *   event: error  data: {"status": 504, "error": "..."}
+ * The stream only starts with the first event, so failures before any text
+ * still get a normal HTTP status.
+ */
+type Responder = {
+  readonly streaming: boolean;
+  delta(text: string): void;
+  reset(): void;
+  done(body: unknown): void;
+  fail(status: number, error: string): void;
+};
+
+function responder(res: Response, streaming: boolean): Responder {
+  let started = false;
+  const write = (event: string, data: unknown) => {
+    if (res.writableEnded || res.destroyed) return;
+    if (!started) {
+      started = true;
+      res.status(200);
+      res.set({
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+        // Tells nginx not to buffer the stream.
+        'X-Accel-Buffering': 'no',
+      });
+      res.flushHeaders();
+    }
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  return {
+    streaming,
+    delta(text) {
+      if (streaming && text) write('delta', { text });
+    },
+    reset() {
+      if (streaming && started) write('reset', {});
+    },
+    done(body) {
+      if (!streaming) {
+        res.json(body);
+        return;
+      }
+      write('done', body);
+      res.end();
+    },
+    fail(status, error) {
+      if (!streaming || !started) {
+        res.status(status).json({ error });
+        return;
+      }
+      write('error', { status, error });
+      res.end();
+    },
+  };
+}
+
+function wantsStream(accept: string | undefined): boolean {
+  return /(^|,)\s*text\/event-stream\b/i.test(accept ?? '');
 }
 
 /** Cancels the upstream call when the HTTP client disconnects early. */
@@ -48,7 +122,9 @@ export function aiRouter(
   aiClient: AiClient | undefined,
   config: Config,
   askData?: DataQuestionHandler,
+  options: { metrics?: Metrics; pool?: Pool } = {},
 ): Router {
+  const { metrics, pool } = options;
   const router = Router();
 
   router.use(requireAuth);
@@ -145,6 +221,12 @@ export function aiRouter(
       }
       const started = Date.now();
       const signal = abortOnClose(res);
+      const out = responder(res, wantsStream(req.get('accept')));
+      const failAi = (err: AiError) => {
+        const failure = publicAiError(res, err);
+        if (failure) out.fail(failure.status, failure.error);
+        else if (out.streaming && res.headersSent) res.end();
+      };
 
       const { dataSourceId } = parsed.data;
       if (dataSourceId) {
@@ -165,12 +247,19 @@ export function aiRouter(
         const questionSignal = AbortSignal.any([signal, deadline]);
         const tooSlow = () => {
           req.log.warn({ dataSourceId, latencyMs: Date.now() - started }, 'Data question deadline reached');
-          res.status(504).json({ error: 'That question took too long to answer. Try again, or ask something simpler.' });
+          out.fail(504, 'That question took too long to answer. Try again, or ask something simpler.');
         };
         try {
-          const answer = await askData(userId, dataSourceId.toLowerCase(), parsed.data, aiClient, questionSignal);
+          const answer = await askData(
+            userId,
+            dataSourceId.toLowerCase(),
+            parsed.data,
+            aiClient,
+            questionSignal,
+            out.streaming ? { onDelta: (text) => out.delta(text), onReset: () => out.reset() } : undefined,
+          );
           if (!answer) {
-            res.status(404).json({ error: 'Data source not found' });
+            out.fail(404, 'Data source not found');
             return;
           }
           // Never log the question, SQL or rows: only the outcome and sizes.
@@ -186,11 +275,21 @@ export function aiRouter(
               cache: answer.exec?.cache,
               attempts: answer.exec?.attempts,
               fetchMs: answer.exec?.durationMs,
+              queryOrigin: answer.queryOrigin,
+              answerOrigin: answer.answerOrigin,
               latencyMs: Date.now() - started,
+              streamed: out.streaming,
             },
             'AI data question',
           );
-          res.json({
+          metrics?.recordQuestion({
+            status: answer.status,
+            latencyMs: Date.now() - started,
+            aiCalls: answer.aiCalls,
+            queryOrigin: answer.queryOrigin,
+            answerOrigin: answer.answerOrigin,
+          });
+          out.done({
             reply: answer.reply,
             model: aiClient.defaultModel,
             dataSource: { name: answer.sourceName },
@@ -201,21 +300,28 @@ export function aiRouter(
               tables: answer.tablesUsed,
               result: answer.result,
               cached: answer.exec?.cache === 'hit',
+              queryOrigin: answer.queryOrigin ?? 'ai',
+              answerOrigin: answer.answerOrigin ?? 'ai',
+              exampleId: answer.exampleId ?? null,
             },
           });
         } catch (err) {
+          if (!signal.aborted) {
+            const errorKind = deadline.aborted ? 'deadline' : err instanceof AiError || err instanceof DataFetchError ? err.kind : 'internal';
+            metrics?.recordQuestion({ status: 'error', latencyMs: Date.now() - started, aiCalls: 0, errorKind });
+          }
           if (deadline.aborted && !signal.aborted && (err instanceof AiError || err instanceof DataFetchError)) {
             tooSlow();
             return;
           }
           if (err instanceof AiError) {
-            sendAiError(res, err);
+            failAi(err);
             return;
           }
           if (err instanceof DataFetchError) {
             if (err.kind === 'aborted') return;
             req.log.warn({ dataSourceId, fetchErrorKind: err.kind }, 'Data source unavailable');
-            res.status(424).json({ error: `Could not use the data source: ${err.message}` });
+            out.fail(424, `Could not use the data source: ${err.message}`);
             return;
           }
           throw err;
@@ -232,10 +338,11 @@ export function aiRouter(
           ...(parsed.data.mode === 'voice' ? { maxTokens: VOICE_MAX_TOKENS } : {}),
           temperature: 0.5,
           signal,
+          ...(out.streaming ? { onDelta: (text: string) => out.delta(text) } : {}),
         });
         const reply = result.content.trim();
         if (!reply) {
-          sendAiError(res, new AiError('bad_response', 'AI returned an empty reply'));
+          failAi(new AiError('bad_response', 'AI returned an empty reply'));
           return;
         }
         // Message content is never logged: only sizes and timings.
@@ -246,17 +353,46 @@ export function aiRouter(
             turns: parsed.data.messages.length,
             latencyMs: Date.now() - started,
             usage: result.usage,
+            streamed: out.streaming,
           },
           'AI chat reply',
         );
-        res.json({ reply, model: result.model, finishReason: result.finishReason });
+        out.done({ reply, model: result.model, finishReason: result.finishReason });
       } catch (err) {
         if (err instanceof AiError) {
-          sendAiError(res, err);
+          failAi(err);
           return;
         }
         throw err;
       }
+    }),
+  );
+
+  /**
+   * Thumbs up/down on a data answer. The rating, question and SQL are kept
+   * per source as its regression set (see npm run regression).
+   */
+  router.post(
+    '/feedback',
+    chatLimiter,
+    asyncHandler(async (req, res) => {
+      if (!pool) {
+        res.status(404).json({ error: 'Not found' });
+        return;
+      }
+      const parsed = feedbackSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid feedback' });
+        return;
+      }
+      const saved = await recordFeedback(pool, req.user!.id, parsed.data);
+      if (!saved) {
+        res.status(404).json({ error: 'Data source not found' });
+        return;
+      }
+      metrics?.recordFeedback(saved.rating);
+      req.log.info({ dataSourceId: parsed.data.dataSourceId, rating: saved.rating, feedbackId: saved.id }, 'Answer feedback');
+      res.status(201).json({ feedback: { id: saved.id, rating: saved.rating } });
     }),
   );
 

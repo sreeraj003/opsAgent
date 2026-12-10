@@ -60,3 +60,44 @@ export function snapshotData(data: unknown, maxChars: number): DataSnapshot {
     truncated: parts.length < rows.length,
   };
 }
+
+const SUMMARY_MAX_COLUMNS = 20;
+const SUMMARY_TOP_VALUES = 5;
+const SUMMARY_VALUE_CHARS = 60;
+
+/**
+ * Per-column facts over all rows, computed on the server so the model can
+ * answer about rows that did not fit in its prompt: count, sum, min, max and
+ * average of numeric columns; distinct count and most common values of the
+ * others. Returns '' for no rows.
+ */
+export function summarizeRows(rows: readonly Record<string, unknown>[]): string {
+  if (rows.length === 0) return '';
+  const columns = Object.keys(rows[0]!).slice(0, SUMMARY_MAX_COLUMNS);
+  const lines = [`rows: ${rows.length}`];
+  for (const column of columns) {
+    const values = rows.map((row) => row[column]).filter((v) => v !== null && v !== undefined && v !== '');
+    const numbers = values.map((v) => (typeof v === 'number' ? v : typeof v === 'string' && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : Number.NaN));
+    const name = column.slice(0, SUMMARY_VALUE_CHARS);
+    if (values.length > 0 && numbers.every((n) => Number.isFinite(n))) {
+      const sum = numbers.reduce((a, b) => a + b, 0);
+      const round = (n: number) => Math.round(n * 100) / 100;
+      lines.push(
+        `${name}: numeric, ${values.length} values, sum ${round(sum)}, min ${round(Math.min(...numbers))}, max ${round(Math.max(...numbers))}, average ${round(sum / numbers.length)}`,
+      );
+      continue;
+    }
+    const counts = new Map<string, number>();
+    for (const value of values) {
+      const text = (typeof value === 'string' ? value : JSON.stringify(value)).slice(0, SUMMARY_VALUE_CHARS);
+      counts.set(text, (counts.get(text) ?? 0) + 1);
+    }
+    const top = [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, SUMMARY_TOP_VALUES)
+      .map(([value, count]) => `${JSON.stringify(value)} x${count}`)
+      .join(', ');
+    lines.push(`${name}: ${values.length} values, ${counts.size} distinct${top ? `; most common: ${top}` : ''}`);
+  }
+  return lines.join('\n');
+}

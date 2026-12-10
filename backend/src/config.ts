@@ -67,6 +67,17 @@ const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
   CORS_ORIGINS: originList,
+  // Signed-in users with these emails may open the AI metrics view.
+  ADMIN_EMAILS: z
+    .string()
+    .default('')
+    .transform((value) =>
+      value
+        .split(',')
+        .map((email) => email.trim().toLowerCase())
+        .filter((email) => email.length > 0),
+    )
+    .pipe(z.array(z.string().regex(/^[^\s@,]{1,64}@[^\s@,]{1,190}$/, 'ADMIN_EMAILS must be a comma-separated list of emails'))),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   RATE_LIMIT_MAX: z.coerce.number().int().positive().default(100),
   BODY_LIMIT: z
@@ -192,6 +203,10 @@ const envSchema = z.object({
   AI_MAX_RETRIES: unsetIfBlank(z.coerce.number().int().min(0).max(3).optional()),
   // Circuit breaker: after this many provider failures in a row, skip that
   // provider for the cooldown instead of making users wait.
+  // Streamed answers: give up when no text has arrived this long after the
+  // request, or when the stream goes quiet this long in the middle.
+  AI_STREAM_FIRST_TOKEN_MS: z.coerce.number().int().min(1_000).max(60_000).default(20_000),
+  AI_STREAM_IDLE_MS: z.coerce.number().int().min(1_000).max(60_000).default(15_000),
   AI_BREAKER_FAILURES: z.coerce.number().int().min(1).max(50).default(5),
   AI_BREAKER_COOLDOWN_MS: z.coerce.number().int().min(1_000).max(600_000).default(30_000),
   // A data question (all its AI and API calls) must finish within this, and
@@ -242,6 +257,16 @@ const envSchema = z.object({
     .default(5_000_000),
   // How much of the fetched data (as JSON text) is put in front of the AI.
   DATA_SOURCE_MAX_PROMPT_CHARS: z.coerce.number().int().min(1_000).max(200_000).default(60_000),
+  // Reuse the SQL written for the same conversation on the same schema, and
+  // the answer written for the same question over the same rows. 0 turns a
+  // cache off. Kept in memory only.
+  DATA_SQL_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(3_600),
+  DATA_ANSWER_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).max(86_400).default(600),
+  // Save answered questions with their SQL (per source, in the database) and
+  // show similar ones to the model as examples; verified ones are reused.
+  DATA_LEARN_EXAMPLES: booleanString.default(true),
+  // Answer "no rows" and single-value results without an AI call.
+  DATA_ANSWER_TEMPLATES: booleanString.default(true),
   DATA_SOURCE_TEST_RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   DATA_SOURCE_TEST_RATE_LIMIT_MAX: z.coerce.number().int().positive().default(10),
 });
@@ -263,6 +288,8 @@ function aiProviders(e: Env): Pick<AiConfig, 'providers' | 'primary' | 'fallback
       maxRetries,
       maxTokens: e.NVIDIA_MAX_TOKENS,
       tokenParam: 'max_completion_tokens',
+      streamFirstTokenMs: e.AI_STREAM_FIRST_TOKEN_MS,
+      streamIdleMs: e.AI_STREAM_IDLE_MS,
     },
     nvidia: {
       provider: 'nvidia',
@@ -274,6 +301,8 @@ function aiProviders(e: Env): Pick<AiConfig, 'providers' | 'primary' | 'fallback
       maxRetries,
       maxTokens: e.NVIDIA_MAX_TOKENS,
       tokenParam: 'max_tokens',
+      streamFirstTokenMs: e.AI_STREAM_FIRST_TOKEN_MS,
+      streamIdleMs: e.AI_STREAM_IDLE_MS,
     },
   };
   const hasKey = (name: AiProviderName) => Boolean(providers[name].apiKey);
@@ -328,6 +357,8 @@ export type Config = {
     cookieName: string;
   };
   loginRateLimit: { windowMs: number; max: number };
+  /** Lower-cased emails of users who may see the AI metrics. */
+  adminEmails: string[];
   ai: AiConfig;
   dataSources: DataSourceConfig;
 };
@@ -342,6 +373,11 @@ export type DataSourceConfig = {
   cacheMaxBytes: number;
   maxResponseBytes: number;
   maxPromptChars: number;
+  /** Seconds; 0 turns the cache off. */
+  sqlCacheTtlSeconds: number;
+  answerCacheTtlSeconds: number;
+  learnExamples: boolean;
+  answerTemplates: boolean;
   testRateLimit: { windowMs: number; max: number };
 };
 
@@ -362,6 +398,9 @@ export type AiProviderConfig = {
   maxTokens: number;
   /** xAI deprecated max_tokens in favour of max_completion_tokens. */
   tokenParam: 'max_tokens' | 'max_completion_tokens';
+  /** Streamed calls: time allowed until the first piece arrives, and between pieces. */
+  streamFirstTokenMs?: number;
+  streamIdleMs?: number;
 };
 
 export type AiConfig = {
@@ -416,6 +455,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       cookieName: cookieSecure ? '__Host-opsagent_session' : 'opsagent_session',
     },
     loginRateLimit: { windowMs: e.LOGIN_RATE_LIMIT_WINDOW_MS, max: e.LOGIN_RATE_LIMIT_MAX },
+    adminEmails: e.ADMIN_EMAILS,
     ai: {
       ...aiProviders(e),
       sqlMaxTokens: e.AI_SQL_MAX_TOKENS,
@@ -438,6 +478,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       cacheMaxBytes: e.DATA_SOURCE_CACHE_MAX_MB * 1024 * 1024,
       maxResponseBytes: e.DATA_SOURCE_MAX_RESPONSE_BYTES,
       maxPromptChars: e.DATA_SOURCE_MAX_PROMPT_CHARS,
+      sqlCacheTtlSeconds: e.DATA_SQL_CACHE_TTL_SECONDS,
+      answerCacheTtlSeconds: e.DATA_ANSWER_CACHE_TTL_SECONDS,
+      learnExamples: e.DATA_LEARN_EXAMPLES,
+      answerTemplates: e.DATA_ANSWER_TEMPLATES,
       testRateLimit: {
         windowMs: e.DATA_SOURCE_TEST_RATE_LIMIT_WINDOW_MS,
         max: e.DATA_SOURCE_TEST_RATE_LIMIT_MAX,
